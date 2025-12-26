@@ -1,0 +1,143 @@
+import SwiftUI
+import WebKit
+import AVKit
+
+struct LiquidBrowserView: View {
+    @StateObject private var viewModel = BrowserViewModel()
+    @StateObject private var castManager = CastManager.shared
+    @State private var urlInput: String = ""
+    @State private var isVideoSheetPresented: Bool = false
+    @State private var isBookmarksSheetPresented: Bool = false
+    
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            // 1. Web Content Layer
+            BrowserView(viewModel: viewModel)
+                .ignoresSafeArea()
+            
+            // 0. "Hidden" Video Player (Foreground Layer)
+            // MUST be on TOP of the WebView to be considered "visible" by the Mac window server.
+            // We use 1x1 pixel and low opacity to make it practically invisible to the user.
+            if let player = castManager.player {
+                HiddenPlayerView(player: player)
+                    .frame(width: 50, height: 50) 
+                    .opacity(1.0)
+                    .allowsHitTesting(false) // Pass-through touches to WebView
+            }
+            
+            // 2. Navigation Layer (Floating Capsule)
+            VStack {
+                // Optional: Progress Bar at top
+                if viewModel.isLoading {
+                    ProgressView(value: viewModel.estimatedProgress)
+                        .progressViewStyle(.linear)
+                        .tint(.blue)
+                        .frame(height: 2)
+                }
+                
+                Spacer()
+                
+                // Now Playing Controls (visible when casting)
+                if castManager.isCasting {
+                    NowPlayingBar(castManager: castManager)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .padding(.bottom, 8)
+                }
+                
+                FloatingCapsule(
+                    urlText: $urlInput,
+                    isVideoDetected: .constant(!viewModel.detectedVideos.isEmpty),
+                    onEditingChanged: { isEditing in isUserTyping = isEditing },
+                    onBack: { viewModel.goBack() },
+                    onForward: { viewModel.goForward() },
+                    onReload: { viewModel.reload() },
+                    onBookmarks: { isBookmarksSheetPresented = true },
+                    onCast: { isVideoSheetPresented = true }
+                )
+                // Sync URL Input with WebView events
+                .onChange(of: viewModel.currentURLString) { _, newValue in
+                    if !isUserTyping { urlInput = newValue }
+                }
+                .onSubmit {
+                    viewModel.loadURL(urlInput)
+                }
+            }
+            .ignoresSafeArea(.keyboard)
+            
+            // 3. Sheet Layer
+            if isVideoSheetPresented {
+                // Catch interactions outside sheet
+                Color.black.opacity(0.3)
+                    .ignoresSafeArea()
+                    .onTapGesture { isVideoSheetPresented = false }
+                    .transition(.opacity)
+                
+                VideoDetectionSheet(
+                    videos: viewModel.detectedVideos,
+                    onCast: { video in
+                        // Trigger Casting
+                        CastManager.shared.castVideo(url: video.url)
+                        
+                        // Save to History (Watch History)
+                        if let pageURL = URL(string: viewModel.currentURLString) {
+                            HistoryManager.shared.addToHistory(title: viewModel.pageTitle, url: pageURL)
+                        }
+                        
+                        isVideoSheetPresented = false
+                    },
+                    onCancel: { isVideoSheetPresented = false }
+                )
+                .transition(.move(edge: .bottom))
+                .zIndex(2)
+            }
+            
+            // 4. Bookmarks Sheet layer
+            if isBookmarksSheetPresented {
+               Color.black.opacity(0.3)
+                   .ignoresSafeArea()
+                   .onTapGesture { isBookmarksSheetPresented = false }
+                   .transition(.opacity)
+                
+                LibrarySheet(
+                    currentTitle: viewModel.pageTitle.isEmpty ? "Current Page" : viewModel.pageTitle,
+                    currentURL: URL(string: viewModel.currentURLString),
+                    onSelect: { url in
+                        viewModel.loadURL(url.absoluteString)
+                        isBookmarksSheetPresented = false
+                    },
+                    onClose: { isBookmarksSheetPresented = false }
+                )
+                .transition(.move(edge: .bottom))
+                .zIndex(3)
+            }
+        }
+        .animation(.spring(), value: isVideoSheetPresented)
+        .animation(.spring(), value: isBookmarksSheetPresented)
+        .animation(.default, value: viewModel.isLoading)
+        .onAppear {
+            urlInput = viewModel.currentURLString
+        }
+        .background(keyboardShortcuts)
+    }
+    
+    
+    
+    // Helper to prevent overwriting user typing
+    @State private var isUserTyping: Bool = false
+    
+    var keyboardShortcuts: some View {
+        Group {
+            Button(action: { viewModel.reload() }) { EmptyView() }
+                .keyboardShortcut("r", modifiers: .command)
+            Button(action: { viewModel.goBack() }) { EmptyView() }
+                .keyboardShortcut("[", modifiers: .command)
+            Button(action: { viewModel.goForward() }) { EmptyView() }
+                .keyboardShortcut("]", modifiers: .command)
+        }
+    }
+}
+
+#Preview {
+    LiquidBrowserView()
+}

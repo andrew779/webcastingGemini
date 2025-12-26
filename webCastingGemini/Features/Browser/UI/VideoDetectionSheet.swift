@@ -1,0 +1,130 @@
+import SwiftUI
+
+
+
+struct VideoDetectionSheet: View {
+    let videos: [DetectedVideo]
+    var onCast: (DetectedVideo) -> Void
+    var onCancel: () -> Void
+    
+    var body: some View {
+        VStack(spacing: 0) {
+            // Drag Handle
+            Capsule()
+                .fill(Color.secondary.opacity(0.3))
+                .frame(width: 40, height: 5)
+                .padding(.top, 12)
+                .padding(.bottom, 12)
+            
+            // Header
+            HStack {
+                Text("Detected Videos")
+                    .font(LiquidTheme.Fonts.heroTitle)
+                    .font(.headline)
+                
+                Spacer()
+                
+                HStack(spacing: 16) {
+                    // Native AirPlay Picker
+                    RoutePickerView()
+                        .frame(width: 30, height: 30)
+                    
+                    // Close Button
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 8)
+            
+            Divider()
+                .background(.white.opacity(0.2))
+            
+            // Unified List
+            List(videos) { video in
+                Button(action: { onCast(video) }) {
+                    HStack(spacing: 12) {
+                        // Info
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(video.title)
+                                .font(LiquidTheme.Fonts.body)
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            
+                            Text(video.url.host ?? "Unknown Source")
+                                .font(LiquidTheme.Fonts.caption)
+                                .foregroundStyle(.secondary)
+                            
+                            Text(video.url.path)
+                                .font(LiquidTheme.Fonts.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            
+                            HStack(spacing: 8) {
+                                if video.quality != "Auto" {
+                                    badge(text: video.quality, color: .gray)
+                                }
+                                
+                                if video.url.absoluteString.contains("m3u8") {
+                                    badge(text: "HLS", color: .green)
+                                } else if video.url.pathExtension == "mp4" {
+                                    badge(text: "MP4", color: .blue)
+                                }
+                            }
+                            .padding(.top, 2)
+                        }
+                        
+                        Spacer()
+                        
+                        // Action Icon
+                        Image(systemName: "tv.circle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(LiquidTheme.Colors.primary)
+                            .shadow(color: LiquidTheme.Colors.primary.opacity(0.3), radius: 5)
+                    }
+                    .padding(.vertical, 8)
+                }
+                .listRowBackground(Color.clear)
+                .listRowSeparatorTint(.white.opacity(0.2))
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .frame(maxHeight: 400) // Prevent full screen expansion
+        }
+        .background(LiquidTheme.sheetMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: LiquidTheme.cornerRadiusHuge, style: .continuous))
+        .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: -5)
+        .padding(.top, 40) // Safety padding
+    }
+    
+    func badge(text: String, color: Color) -> some View {
+        Text(text)
+            .font(LiquidTheme.Fonts.caption2)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.2)))
+            .foregroundStyle(color)
+    }
+}
+
+#Preview {
+    ZStack {
+        Color.gray.ignoresSafeArea()
+        VStack {
+            Spacer()
+            VideoDetectionSheet(
+                videos: [
+                    DetectedVideo(title: "Big Buck Bunny", url: URL(string: "http://test")!, quality: "1080p • HLS", isPreferred: true),
+                    DetectedVideo(title: "Trailer 1", url: URL(string: "http://test")!, quality: "720p", isPreferred: false),
+                    DetectedVideo(title: "Background Loop", url: URL(string: "http://test")!, quality: "Low", isPreferred: false)
+                ],
+                onCast: { _ in },
+                onCancel: {}
+            )
+        }
+    }
+}
