@@ -15,9 +15,7 @@ class BookmarkManager: ObservableObject {
         loadBookmarks()
         // Seed if empty
         if bookmarks.isEmpty {
-            addBookmark(title: "YouTube", url: URL(string: "https://www.youtube.com")!)
             addBookmark(title: "Google", url: URL(string: "https://www.google.com")!)
-            addBookmark(title: "Vimeo", url: URL(string: "https://vimeo.com")!)
         }
     }
     
