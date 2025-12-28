@@ -9,7 +9,7 @@ class BookmarkManager: ObservableObject {
     
     @Published var bookmarks: [Bookmark] = []
     
-    private let kBookmarksKey = "saved_bookmarks_v1"
+    private let kBookmarksKey = "saved_bookmarks_v2"
     
     init() {
         loadBookmarks()

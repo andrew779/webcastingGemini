@@ -54,6 +54,13 @@ class BrowserViewModel: ObservableObject {
     }
     
     // Called when navigation completes (from VC)
+    // Called when navigation starts (from VC)
+    func didStartNavigation() {
+        isLoading = true
+        // Clear detected videos from previous session/page
+        detectedVideos.removeAll()
+    }
+    
     // Called when navigation completes (from VC)
     func didFinishLoading() {
         // We previously saved history here, but now we only save when casting starts.

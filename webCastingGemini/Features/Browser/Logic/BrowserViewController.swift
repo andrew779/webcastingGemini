@@ -128,7 +128,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
     }
     
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        viewModel?.isLoading = true
+        viewModel?.didStartNavigation()
     }
     
     // MARK: - Video Detection
