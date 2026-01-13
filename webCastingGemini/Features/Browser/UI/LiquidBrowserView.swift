@@ -12,8 +12,13 @@ struct LiquidBrowserView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            // Background
+            LiquidTheme.Colors.backgroundGradient
+                .ignoresSafeArea()
+            
             // 1. Web Content Layer
             BrowserView(viewModel: viewModel)
+                .background(.clear) // Ensure webview is transparent-ish if needed or just sits on top
                 .ignoresSafeArea()
             
             // 0. "Hidden" Video Player (Foreground Layer)
@@ -37,23 +42,39 @@ struct LiquidBrowserView: View {
                 }
                 
                 Spacer()
+                    .allowsHitTesting(false) // Critical: Let touches pass through the empty space
                 
-                // Now Playing Controls (visible when casting)
-                if castManager.isCasting {
+                // Now Playing Controls
+                if CastingManager.shared.isCasting {
+                    DLNAControlBar()
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .padding(.bottom, 8)
+                } else if castManager.isCasting {
                     NowPlayingBar(castManager: castManager)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                         .padding(.bottom, 8)
                 }
                 
+                // Floating Cast Pill
+                if !viewModel.detectedVideos.isEmpty || CastingManager.shared.connectedDevice != nil || castManager.isCasting {
+                    CastStatusPill {
+                        isVideoSheetPresented = true
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .padding(.bottom, -10) // Hug the bar
+                }
+                
                 FloatingCapsule(
                     urlText: $urlInput,
                     isVideoDetected: .constant(!viewModel.detectedVideos.isEmpty),
+                    canGoBack: viewModel.canGoBack,
+                    canGoForward: viewModel.canGoForward,
                     onEditingChanged: { isEditing in isUserTyping = isEditing },
                     onBack: { viewModel.goBack() },
                     onForward: { viewModel.goForward() },
                     onReload: { viewModel.reload() },
                     onBookmarks: { isBookmarksSheetPresented = true },
-                    onCast: { isVideoSheetPresented = true }
+                    onCast: { /* No-op, moved to Pill */ }
                 )
                 // Sync URL Input with WebView events
                 .onChange(of: viewModel.currentURLString) { _, newValue in
@@ -77,7 +98,11 @@ struct LiquidBrowserView: View {
                     videos: viewModel.detectedVideos,
                     onCast: { video in
                         // Trigger Casting
-                        CastManager.shared.castVideo(url: video.url)
+                        if let _ = CastingManager.shared.connectedDevice {
+                            CastingManager.shared.cast(videoURL: video.url, title: video.title)
+                        } else {
+                            CastManager.shared.castVideo(url: video.url)
+                        }
                         
                         // Save to History (Watch History)
                         if let pageURL = URL(string: viewModel.currentURLString) {

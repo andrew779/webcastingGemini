@@ -6,6 +6,13 @@
 	<array>
 		<string>audio</string>
 	</array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>We need access to your local network to discover and cast videos to TV devices.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_googlecast._tcp</string>
+        <string>_airplay._tcp</string>
+    </array>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
 </dict>

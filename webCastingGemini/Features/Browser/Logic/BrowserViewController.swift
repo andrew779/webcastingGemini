@@ -55,6 +55,8 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
              webView.customUserAgent = iPadUserAgent
         }
         
+        
+        
         webView.navigationDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)

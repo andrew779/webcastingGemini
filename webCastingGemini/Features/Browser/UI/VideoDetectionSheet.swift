@@ -7,6 +7,8 @@ struct VideoDetectionSheet: View {
     var onCast: (DetectedVideo) -> Void
     var onCancel: () -> Void
     
+    @State private var showDevicePicker = false
+    
     var body: some View {
         VStack(spacing: 0) {
             // Drag Handle
@@ -29,6 +31,13 @@ struct VideoDetectionSheet: View {
                     RoutePickerView()
                         .frame(width: 30, height: 30)
                     
+                    // DLNA Connect Button
+                    Button(action: { showDevicePicker = true }) {
+                        Image(systemName: CastingManager.shared.connectedDevice != nil ? "tv.fill" : "tv")
+                            .font(.title2)
+                            .foregroundStyle(CastingManager.shared.connectedDevice != nil ? .blue : .secondary)
+                    }
+                    
                     // Close Button
                     Button(action: onCancel) {
                         Image(systemName: "xmark.circle.fill")
@@ -39,6 +48,9 @@ struct VideoDetectionSheet: View {
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 8)
+            .sheet(isPresented: $showDevicePicker) {
+                CastingDevicePicker()
+            }
             
             Divider()
                 .background(.white.opacity(0.2))
@@ -95,18 +107,25 @@ struct VideoDetectionSheet: View {
             .scrollContentBackground(.hidden)
             .frame(maxHeight: 400) // Prevent full screen expansion
         }
-        .background(LiquidTheme.sheetMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: LiquidTheme.cornerRadiusHuge, style: .continuous))
-        .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: -5)
-        .padding(.top, 40) // Safety padding
+        .background(
+             LiquidTheme.Colors.backgroundGradient
+                .ignoresSafeArea()
+        )
+        .glassCardStyle()
+        .padding(.top, 60) // Show more of the background
+        .shadow(color: .black.opacity(0.15), radius: 30, x: 0, y: -10)
     }
     
     func badge(text: String, color: Color) -> some View {
         Text(text)
             .font(LiquidTheme.Fonts.caption2)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
-            .background(Capsule().fill(color.opacity(0.2)))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.thinMaterial)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().strokeBorder(color.opacity(0.3), lineWidth: 1)
+            )
             .foregroundStyle(color)
     }
 }

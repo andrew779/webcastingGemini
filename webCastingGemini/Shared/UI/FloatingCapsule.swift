@@ -3,6 +3,11 @@ import SwiftUI
 struct FloatingCapsule: View {
     @Binding var urlText: String
     @Binding var isVideoDetected: Bool
+    
+    // Dynamic Navigation State
+    var canGoBack: Bool = false
+    var canGoForward: Bool = false
+    
     var onEditingChanged: (Bool) -> Void = { _ in }
     var onBack: () -> Void
     var onForward: () -> Void
@@ -14,48 +19,61 @@ struct FloatingCapsule: View {
     
     var body: some View {
         HStack(spacing: 12) {
-            // Navigation Group
-            HStack(spacing: 4) {
+            
+            // 1. Navigation Island
+            HStack(spacing: 0) {
                 IconButton(icon: "chevron.left", action: onBack)
-                IconButton(icon: "chevron.right", action: onForward)
-            }
-            
-            // URL Bar
-            TextField("Search or type URL", text: $urlText, onEditingChanged: onEditingChanged)
-                .font(LiquidTheme.Fonts.navText)
-                .focused($isFocused)
-                .submitLabel(.go)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .padding(.horizontal, 12)
-                .background(Color.black.opacity(0.05))
-                .clipShape(Capsule())
-            
-            // Action Group
-            IconButton(icon: "book", action: onBookmarks)
-            
-            if isVideoDetected {
-                // Pulse Animation for detection
-                Button(action: onCast) {
-                    Image(systemName: "tv.badge.wifi.fill") // or sparkles.tv.fill
-                        .font(.system(size: 20))
-                        .foregroundStyle(.white)
-                        .padding(10)
-                        .background(Color.blue)
-                        .clipShape(Circle())
-                        .shadow(color: .blue.opacity(0.5), radius: 5, x: 0, y: 0)
+                    .frame(width: 44)
+                    .foregroundStyle(canGoBack ? Color.primary : Color.secondary.opacity(0.3))
+                    .disabled(!canGoBack)
+                
+                if canGoForward {
+                    Divider()
+                        .frame(height: 20)
+                        .background(Color.secondary.opacity(0.3))
+                        .transition(.scale.combined(with: .opacity))
+                    
+                    IconButton(icon: "chevron.right", action: onForward)
+                        .frame(width: 44)
+                        .transition(.scale.combined(with: .opacity))
                 }
-            } else {
+            }
+            .frame(height: 54)
+            .glassCapsuleStyle()
+            .animation(.spring(response: 0.3, dampingFraction: 0.7), value: canGoForward)
+            
+            // 2. Address Island (URL)
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 16)
+                
+                TextField("Search", text: $urlText, onEditingChanged: onEditingChanged)
+                    .font(LiquidTheme.Fonts.navText)
+                    .focused($isFocused)
+                    .submitLabel(.go)
+                    .frame(maxWidth: .infinity)
+                
                 IconButton(icon: "arrow.clockwise", action: onReload)
+                    .frame(width: 40)
+                    .padding(.trailing, 4)
+            }
+            .frame(height: 54)
+            .glassCapsuleStyle()
+            
+            // 3. Menu Island
+            Button(action: onBookmarks) {
+                Image(systemName: "square.on.square") // Tab-like icon
+                    .font(.system(size: 20))
+                    .foregroundStyle(.primary)
+                    .frame(width: 54, height: 54)
+                    .glassCircleStyle()
             }
         }
-        .padding(10)
-        .background(LiquidTheme.capsuleMaterial)
-        .clipShape(Capsule())
-        .frame(maxWidth: 600) // Optimization for iPad/Mac
-        .shadow(color: .black.opacity(0.15), radius: 15, x: 0, y: 5)
         .padding(.horizontal, LiquidTheme.capsulePadding)
         .padding(.bottom, LiquidTheme.capsulePadding)
+        .animation(.spring(response: 0.3, dampingFraction: 0.7), value: canGoForward)
     }
 }
 
@@ -68,26 +86,8 @@ struct IconButton: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 18, weight: .medium))
-                .foregroundStyle(.primary)
-                .frame(width: 40, height: 40)
-        }
-    }
-}
-
-#Preview {
-    ZStack {
-        Color.gray.ignoresSafeArea()
-        VStack {
-            Spacer()
-            FloatingCapsule(
-                urlText: .constant("youtube.com"),
-                isVideoDetected: .constant(true),
-                onBack: {},
-                onForward: {},
-                onReload: {},
-                onBookmarks: {},
-                onCast: {}
-            )
+                .foregroundStyle(Color.black) // Enforce black tint
+                .frame(maxHeight: .infinity) // Fill height for tap area
         }
     }
 }
