@@ -77,10 +77,19 @@ struct VideoDetectionSheet: View {
                                 .truncationMode(.middle)
                             
                             HStack(spacing: 8) {
+                                if let duration = video.metadata?.displayDuration {
+                                    badge(text: duration,
+                                          color: durationColor(for: video.metadata?.duration))
+                                }
+
+                                if let res = video.metadata?.displayResolution {
+                                    badge(text: res, color: .purple)
+                                }
+
                                 if video.quality != "Auto" {
                                     badge(text: video.quality, color: .gray)
                                 }
-                                
+
                                 if video.url.absoluteString.contains("m3u8") {
                                     badge(text: "HLS", color: .green)
                                 } else if video.url.pathExtension == "mp4" {
@@ -116,6 +125,15 @@ struct VideoDetectionSheet: View {
         .shadow(color: .black.opacity(0.15), radius: 30, x: 0, y: -10)
     }
     
+    /// Short clips (<60s) are almost always ads/teasers; flag them in red so
+    /// the user can skip past them at a glance.
+    private func durationColor(for seconds: TimeInterval?) -> Color {
+        guard let s = seconds else { return .secondary }
+        if s < 60 { return .red }
+        if s < 300 { return .orange }
+        return .green
+    }
+
     func badge(text: String, color: Color) -> some View {
         Text(text)
             .font(LiquidTheme.Fonts.caption2)

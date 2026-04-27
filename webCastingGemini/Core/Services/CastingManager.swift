@@ -59,16 +59,20 @@ class CastingManager: ObservableObject {
     
     // MARK: - Playback Control
     
-    func cast(videoURL: URL, title: String = "") {
+    func cast(_ video: DetectedVideo) {
         guard let device = connectedDevice else { return }
-        
-        self.currentMediaURL = videoURL
+
+        // Always go through the proxy when we captured headers, so the TV
+        // receives the manifest with a hostname it can reach (and segments
+        // get fetched with the original Referer).
+        let playbackURL = VideoProxyServer.shared.proxiedURL(for: video)
+        self.currentMediaURL = playbackURL
         self.isCasting = true
-        
+
         // Optimistic UI
         self.connectedDevice?.state = .connecting
-        
-        dlnaService.loadMedia(url: videoURL, to: device) { [weak self] success in
+
+        dlnaService.loadMedia(url: playbackURL, to: device) { [weak self] success in
             DispatchQueue.main.async {
                 if success {
                     self?.connectedDevice?.state = .playing
@@ -79,6 +83,12 @@ class CastingManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Back-compat shim for any existing call sites that still pass a bare URL.
+    func cast(videoURL: URL, title: String = "") {
+        let video = DetectedVideo(title: title, url: videoURL, quality: "Auto", isPreferred: false)
+        cast(video)
     }
     
     func play() {

@@ -97,11 +97,11 @@ struct LiquidBrowserView: View {
                 VideoDetectionSheet(
                     videos: viewModel.detectedVideos,
                     onCast: { video in
-                        // Trigger Casting
+                        // Trigger Casting (proxied if Referer/UA were captured)
                         if let _ = CastingManager.shared.connectedDevice {
-                            CastingManager.shared.cast(videoURL: video.url, title: video.title)
+                            CastingManager.shared.cast(video)
                         } else {
-                            CastManager.shared.castVideo(url: video.url)
+                            CastManager.shared.castVideo(video)
                         }
                         
                         // Save to History (Watch History)

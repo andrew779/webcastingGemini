@@ -1,111 +1,311 @@
 // VideoDetector.js
+// Captures media URLs from arbitrary websites by hooking the network APIs,
+// observing <video> tags, and inspecting MediaSource SourceBuffer activity.
+//
+// Sends messages to the native side via window.webkit.messageHandlers.videoHandler.
+// Message shape:
+//   { kind: "video"|"log"|"error", url, type, title, pageUrl, userAgent, mime }
 
 (function () {
-    console.log("VideoDetector: Injected");
+    if (window.__videoDetectorInstalled) return;
+    window.__videoDetectorInstalled = true;
 
-    function notifyVideoFound(src, type) {
+    var BRIDGE = (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.videoHandler) || null;
+
+    function post(payload) {
+        if (!BRIDGE) return;
+        try { BRIDGE.postMessage(payload); } catch (e) { /* ignore */ }
+    }
+
+    function log() {
+        try {
+            var parts = [];
+            for (var i = 0; i < arguments.length; i++) {
+                var a = arguments[i];
+                parts.push(typeof a === "string" ? a : JSON.stringify(a));
+            }
+            post({ kind: "log", message: "[VideoDetector] " + parts.join(" ") });
+        } catch (e) { /* ignore */ }
+    }
+
+    log("Injected at", location.href);
+
+    // ---------------------------------------------------------------------
+    // URL classification
+    // ---------------------------------------------------------------------
+    // SURFACE_RE — URLs we present to the user as "detected videos".
+    // Only manifests and progressive containers; never raw segment chunks
+    // (those can't be cast on their own and just spam the picker).
+    var SURFACE_RE = new RegExp(
+        "(\\.m3u8|\\.mpd|\\.mp4|\\.m4v|\\.mov|\\.webm|\\.flv|\\.f4v|\\.f4m)" +
+        "|/(manifest|playlist|master|index)(\\.[a-z0-9]+|/|\\?|$)",
+        "i"
+    );
+
+    // SEGMENT_RE — segment / chunk URLs. We *remember* these so MSE detection
+    // can promote a recently-fetched manifest, but we never surface them.
+    var SEGMENT_RE = new RegExp(
+        "(\\.ts(?![a-z0-9])|\\.m4s|\\.aac|\\.vtt)" +
+        "|/(segment|chunk|fragment|seg-|chunk-|frag-)",
+        "i"
+    );
+
+    // Hot-link / ad / analytics noise we never want to surface
+    var BLACKLIST_RE = new RegExp(
+        "(doubleclick\\.net|googlesyndication|google-analytics|googletagmanager|" +
+        "scorecardresearch|hm\\.baidu\\.com|cnzz\\.com|sentry\\.io|" +
+        "tracking|pixel\\.|/ads?/|/beacon|trackmyclickk|bonuscaf)",
+        "i"
+    );
+
+    function isSurfaceMedia(url) {
+        if (!url || typeof url !== "string") return false;
+        if (BLACKLIST_RE.test(url)) return false;
+        return SURFACE_RE.test(url);
+    }
+
+    function isAnyMediaHint(url) {
+        if (!url || typeof url !== "string") return false;
+        if (BLACKLIST_RE.test(url)) return false;
+        return SURFACE_RE.test(url) || SEGMENT_RE.test(url);
+    }
+
+    // Track recent network URLs so MSE/SourceBuffer activity can promote them.
+    var recentRequests = []; // newest first
+    function rememberRequest(url) {
+        if (!url || typeof url !== "string") return;
+        if (url.startsWith("blob:") || url.startsWith("data:")) return;
+        if (BLACKLIST_RE.test(url)) return;
+        if (recentRequests.indexOf(url) !== -1) return;
+        recentRequests.unshift(url);
+        if (recentRequests.length > 40) recentRequests.length = 40;
+    }
+
+    var seenUrls = {};
+    function notifyVideoFound(src, type, mime) {
         if (!src) return;
-
-        // Log blobs for debugging, even if we filter them later
+        if (typeof src !== "string") return;
+        if (src.startsWith("data:")) return;
         if (src.startsWith("blob:")) {
-            console.log("VideoDetector: Found BLOB (likely MSE/DASH) - cannot cast directly:", src);
-            // We can't cast blobs via AirPlay. We rely on the network interceptor to find the manifest.
+            log("Ignoring blob src (MSE/DASH); waiting for manifest fetch:", src);
             return;
         }
+        if (BLACKLIST_RE.test(src)) return;
 
-        if (src.startsWith("data:")) return;
+        // De-dupe within this page lifetime
+        var key = src + "|" + (mime || "");
+        if (seenUrls[key]) return;
+        seenUrls[key] = true;
 
-        // Basic Ad Filters
-        if (src.includes("googlevideo.com") && !src.includes("videoplayback")) return;
-        if (src.includes("doubleclick.net")) return;
-
-        // Send to Swift
-        window.webkit.messageHandlers.videoHandler.postMessage({
-            "url": src,
-            "type": type || "unknown"
+        post({
+            kind: "video",
+            url: src,
+            type: type || "unknown",
+            mime: mime || "",
+            title: document.title || "",
+            pageUrl: location.href,
+            userAgent: navigator.userAgent
         });
     }
 
-    // 1. DOM Observer for <video> tags
-    var observer = new MutationObserver(function (mutations) {
-        mutations.forEach(function (mutation) {
-            mutation.addedNodes.forEach(function (node) {
-                if (node.tagName === 'VIDEO') {
-                    attachListeners(node);
-                    if (node.src) notifyVideoFound(node.src, "mutation");
+    // ---------------------------------------------------------------------
+    // <video> element tracking
+    // ---------------------------------------------------------------------
+    function attachListeners(node) {
+        if (!node || node.__vdAttached) return;
+        node.__vdAttached = true;
 
-                    // Check children <source>
-                    var sources = node.getElementsByTagName('source');
-                    for (var i = 0; i < sources.length; i++) {
-                        if (sources[i].src) notifyVideoFound(sources[i].src, "source_tag");
-                    }
-                }
+        ["play", "loadedmetadata", "loadstart", "canplay"].forEach(function (ev) {
+            node.addEventListener(ev, function () {
+                var src = this.currentSrc || this.src;
+                if (src) notifyVideoFound(src, "video." + ev);
             });
         });
-    });
-
-    observer.observe(document, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['src']
-    });
-
-    function attachListeners(videoNode) {
-        videoNode.addEventListener('play', function () {
-            notifyVideoFound(this.currentSrc || this.src, "play");
-        });
-        videoNode.addEventListener('loadedmetadata', function () {
-            notifyVideoFound(this.currentSrc || this.src, "loadedmetadata");
-        });
-        videoNode.addEventListener('loadstart', function () {
-            notifyVideoFound(this.currentSrc || this.src, "loadstart");
-        });
     }
 
-    // Initial scan
-    function scan() {
-        var videos = document.getElementsByTagName('video');
+    function scanVideos() {
+        var videos = document.getElementsByTagName("video");
         for (var i = 0; i < videos.length; i++) {
             attachListeners(videos[i]);
-            if (videos[i].src) notifyVideoFound(videos[i].src, "initial");
-            var sources = videos[i].getElementsByTagName('source');
+            var v = videos[i];
+            if (v.src) notifyVideoFound(v.src, "video.scan");
+            if (v.currentSrc) notifyVideoFound(v.currentSrc, "video.currentSrc");
+            var sources = v.getElementsByTagName("source");
             for (var j = 0; j < sources.length; j++) {
-                if (sources[j].src) notifyVideoFound(sources[j].src, "initial_source");
+                if (sources[j].src) notifyVideoFound(sources[j].src, "video.source");
             }
         }
     }
-    scan();
-    // Re-scan periodically in case of dynamic frameworks (React/Vue) that bypass mutation observer
-    setInterval(scan, 2000);
 
-    // 2. Network Interception (XHR)
-    var originalOpen = XMLHttpRequest.prototype.open;
-    XMLHttpRequest.prototype.open = function (method, url) {
-        if (typeof url === 'string') {
-            var lower = url.toLowerCase();
-            // Broader check for streaming manifests
-            if (lower.includes('.m3u8') || lower.includes('.mp4') || lower.includes('manifest') || lower.includes('.flv')) {
-                notifyVideoFound(url, "xhr");
+    var observer = new MutationObserver(function (mutations) {
+        for (var i = 0; i < mutations.length; i++) {
+            var m = mutations[i];
+            if (m.addedNodes) {
+                for (var j = 0; j < m.addedNodes.length; j++) {
+                    var node = m.addedNodes[j];
+                    if (node && node.tagName === "VIDEO") {
+                        attachListeners(node);
+                        if (node.src) notifyVideoFound(node.src, "mutation");
+                    } else if (node && node.querySelectorAll) {
+                        var nested = node.querySelectorAll("video");
+                        for (var k = 0; k < nested.length; k++) {
+                            attachListeners(nested[k]);
+                            if (nested[k].src) notifyVideoFound(nested[k].src, "mutation.nested");
+                        }
+                    }
+                }
             }
         }
-        originalOpen.apply(this, arguments);
-    };
+    });
+    try {
+        observer.observe(document.documentElement || document, {
+            childList: true, subtree: true, attributes: true, attributeFilter: ["src"]
+        });
+    } catch (e) { log("MutationObserver failed:", e && e.message); }
 
-    // 3. Network Interception (Fetch)
-    var originalFetch = window.fetch;
-    window.fetch = function (input, init) {
-        var url = input;
-        if (input instanceof Request) {
-            url = input.url;
-        }
-        if (typeof url === 'string') {
-            var lower = url.toLowerCase();
-            if (lower.includes('.m3u8') || lower.includes('.mp4') || lower.includes('manifest') || lower.includes('.flv')) {
-                notifyVideoFound(url, "fetch");
-            }
-        }
-        return originalFetch.apply(this, arguments);
-    };
+    scanVideos();
+    setInterval(scanVideos, 5000);
 
+    // ---------------------------------------------------------------------
+    // Network interception
+    // ---------------------------------------------------------------------
+    try {
+        var origOpen = XMLHttpRequest.prototype.open;
+        XMLHttpRequest.prototype.open = function (method, url) {
+            try {
+                if (typeof url === "string") {
+                    if (isAnyMediaHint(url)) rememberRequest(url);
+                    if (isSurfaceMedia(url)) notifyVideoFound(url, "xhr");
+                }
+            } catch (e) { /* ignore */ }
+            return origOpen.apply(this, arguments);
+        };
+    } catch (e) { log("XHR hook failed:", e && e.message); }
+
+    try {
+        var origFetch = window.fetch;
+        if (typeof origFetch === "function") {
+            window.fetch = function (input, init) {
+                try {
+                    var url = (input && input.url) ? input.url : input;
+                    if (typeof url === "string") {
+                        if (isAnyMediaHint(url)) rememberRequest(url);
+                        if (isSurfaceMedia(url)) notifyVideoFound(url, "fetch");
+                    }
+                } catch (e) { /* ignore */ }
+                return origFetch.apply(this, arguments);
+            };
+        }
+    } catch (e) { log("fetch hook failed:", e && e.message); }
+
+    // ---------------------------------------------------------------------
+    // PerformanceObserver — catches Worker/SW-originated requests too
+    // ---------------------------------------------------------------------
+    try {
+        if (typeof PerformanceObserver === "function") {
+            var po = new PerformanceObserver(function (list) {
+                var entries = list.getEntries();
+                for (var i = 0; i < entries.length; i++) {
+                    var name = entries[i].name;
+                    if (isAnyMediaHint(name)) rememberRequest(name);
+                    if (isSurfaceMedia(name)) notifyVideoFound(name, "performance");
+                }
+            });
+            po.observe({ type: "resource", buffered: true });
+        }
+    } catch (e) { log("PerformanceObserver failed:", e && e.message); }
+
+    // ---------------------------------------------------------------------
+    // MediaSource / SourceBuffer hooks
+    //
+    // When a site uses MSE, the <video> src is a blob: URL and the actual
+    // segments come in via SourceBuffer.appendBuffer. We can't read the
+    // bytes meaningfully here, but we can promote any *recently fetched*
+    // URL that didn't match our regex to a candidate.
+    // ---------------------------------------------------------------------
+    try {
+        if (typeof MediaSource !== "undefined" && MediaSource.prototype && MediaSource.prototype.addSourceBuffer) {
+            var origAdd = MediaSource.prototype.addSourceBuffer;
+            MediaSource.prototype.addSourceBuffer = function (mime) {
+                log("MSE addSourceBuffer:", mime);
+                try {
+                    var sb = origAdd.apply(this, arguments);
+                    var origAppend = sb.appendBuffer;
+                    var promoted = false;
+                    sb.appendBuffer = function (buffer) {
+                        if (!promoted) {
+                            promoted = true;
+                            // Prefer a manifest from the recent-request log; never surface a raw segment.
+                            var manifest = null;
+                            for (var i = 0; i < recentRequests.length; i++) {
+                                if (isSurfaceMedia(recentRequests[i])) { manifest = recentRequests[i]; break; }
+                            }
+                            if (manifest) notifyVideoFound(manifest, "mse", mime);
+                        }
+                        return origAppend.apply(this, arguments);
+                    };
+                    return sb;
+                } catch (e) {
+                    log("MSE wrap failed:", e && e.message);
+                    return origAdd.apply(this, arguments);
+                }
+            };
+        }
+    } catch (e) { log("MSE hook failed:", e && e.message); }
+
+    // ---------------------------------------------------------------------
+    // Error reporting
+    // ---------------------------------------------------------------------
+    window.addEventListener("error", function (e) {
+        try {
+            post({
+                kind: "error",
+                message: (e && e.message) ? String(e.message) : "window.error",
+                source: (e && e.filename) ? String(e.filename) : "",
+                line: (e && e.lineno) ? e.lineno : 0
+            });
+        } catch (_) { /* ignore */ }
+    });
+
+    // Console bridge — keep originals so the dev console still works.
+    // Only forward our own [VideoDetector] logs to Swift; pass everything else
+    // through so the page's console noise doesn't flood Xcode.
+    function fmtArg(a) {
+        if (a === null) return "null";
+        if (a === undefined) return "undefined";
+        if (typeof a === "string") return a;
+        if (typeof a === "number" || typeof a === "boolean") return String(a);
+        try { return JSON.stringify(a); } catch (_) { return String(a); }
+    }
+    try {
+        var origConsoleLog = console.log;
+        var origConsoleWarn = console.warn;
+        var origConsoleError = console.error;
+        console.log = function () {
+            try {
+                var msg = Array.prototype.slice.call(arguments).map(fmtArg).join(" ");
+                if (msg.indexOf("[VideoDetector]") !== -1) {
+                    post({ kind: "log", level: "log", message: msg });
+                }
+            } catch (_) {}
+            return origConsoleLog.apply(console, arguments);
+        };
+        console.warn = function () {
+            try {
+                var msg = Array.prototype.slice.call(arguments).map(fmtArg).join(" ");
+                if (msg.indexOf("[VideoDetector]") !== -1) {
+                    post({ kind: "log", level: "warn", message: msg });
+                }
+            } catch (_) {}
+            return origConsoleWarn.apply(console, arguments);
+        };
+        console.error = function () {
+            try {
+                var msg = Array.prototype.slice.call(arguments).map(fmtArg).join(" ");
+                // Always forward errors — they're rare and useful.
+                post({ kind: "log", level: "error", message: msg });
+            } catch (_) {}
+            return origConsoleError.apply(console, arguments);
+        };
+    } catch (e) { /* ignore */ }
 })();

@@ -17,10 +17,13 @@ class CastManager: NSObject, ObservableObject {
         setupRemoteCommands()
     }
     
-    func castVideo(url: URL) {
-        print("CastManager: Casting \(url) (Simple Mode)")
-        self.currentVideoURL = url
-        
+    func castVideo(_ video: DetectedVideo) {
+        // If the source needs a Referer/UA, route through the local proxy
+        // so the AirPlay receiver (or AVPlayer itself) gets a hostname it can fetch.
+        let playbackURL = VideoProxyServer.shared.proxiedURL(for: video)
+        print("CastManager: Casting \(video.url) via \(playbackURL)")
+        self.currentVideoURL = playbackURL
+
         // Ensure Audio Session is set
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
@@ -28,13 +31,8 @@ class CastManager: NSObject, ObservableObject {
         } catch {
             print("CastManager: Failed to set audio session: \(error)")
         }
-        
-        // 1. Simple Initialization (Baseline Test)
-        // Since user confirmed URL works in Safari (Copy/Paste), it likely has tokens in query params
-        // and doesn't Strictly require Headers/Cookies.
-        // We revert to simple setup to rule out AVURLAsset header issues causing AirPlay glitches.
-        
-        let playerItem = AVPlayerItem(url: url)
+
+        let playerItem = AVPlayerItem(url: playbackURL)
         
         self.player = AVPlayer(playerItem: playerItem)
         self.player?.allowsExternalPlayback = true
@@ -46,9 +44,15 @@ class CastManager: NSObject, ObservableObject {
 
         self.player?.play()
         self.isCasting = true
-        
-        self.updateNowPlayingInfo(title: "Casting Video", url: url)
+
+        self.updateNowPlayingInfo(title: video.title.isEmpty ? "Casting Video" : video.title, url: playbackURL)
         thisStartTimer()
+    }
+
+    /// Back-compat shim for any existing call sites that pass a bare URL.
+    func castVideo(url: URL) {
+        let video = DetectedVideo(title: "Casting Video", url: url, quality: "Auto", isPreferred: false)
+        castVideo(video)
     }
     
     private func thisStartTimer() {

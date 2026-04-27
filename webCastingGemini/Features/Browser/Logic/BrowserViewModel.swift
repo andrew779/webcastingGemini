@@ -67,10 +67,45 @@ class BrowserViewModel: ObservableObject {
     }
     
     func addDetectedVideo(_ video: DetectedVideo) {
-        // Avoid duplicates
-        if !detectedVideos.contains(where: { $0.url == video.url }) {
-            // Prepend new videos so the latest ones appear at the top
-            detectedVideos.insert(video, at: 0)
+        guard !detectedVideos.contains(where: { $0.url == video.url }) else { return }
+        // Manifests (HLS/DASH) always sort above progressive/unknown — those are
+        // what the user actually wants to cast. Within each tier, newest first.
+        if video.isPreferred {
+            if let firstNonPreferred = detectedVideos.firstIndex(where: { !$0.isPreferred }) {
+                detectedVideos.insert(video, at: firstNonPreferred)
+            } else {
+                detectedVideos.insert(video, at: 0)
+            }
+        } else {
+            detectedVideos.append(video)
+        }
+        probeMetadata(for: video)
+    }
+
+    private func probeMetadata(for video: DetectedVideo) {
+        Task { [weak self] in
+            let meta = await VideoProber.shared.probe(video)
+            await MainActor.run { self?.applyMetadata(meta, to: video.id) }
+        }
+    }
+
+    private func applyMetadata(_ metadata: VideoMetadata, to id: UUID) {
+        guard let i = detectedVideos.firstIndex(where: { $0.id == id }) else { return }
+        var updated = detectedVideos[i]
+        updated.metadata = metadata
+        detectedVideos[i] = updated
+        resort()
+    }
+
+    /// Within each tier (preferred first), sort longer videos before shorter
+    /// ones so a 33-min real video naturally floats above a 13-sec ad.
+    /// Items without a duration yet keep their existing position via stable sort.
+    private func resort() {
+        detectedVideos.sort { a, b in
+            if a.isPreferred != b.isPreferred { return a.isPreferred && !b.isPreferred }
+            let da = a.metadata?.duration ?? -1
+            let db = b.metadata?.duration ?? -1
+            return da > db
         }
     }
 }
