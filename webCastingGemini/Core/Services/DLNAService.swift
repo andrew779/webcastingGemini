@@ -1,349 +1,239 @@
 import Foundation
-import Network
+import Darwin
 import Combine
 
-enum DLNAAction: String {
-    case play = "Play"
-    case pause = "Pause"
-    case stop = "Stop"
+enum DLNAError: LocalizedError {
+    case invalidResponse, unavailable, fault(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse: "Invalid TV response or missing AVTransport service."
+        case .unavailable: "TV discovery unavailable. Check local network access or enter the device description URL."
+        case .fault(let code): "TV rejected the command (UPnP \(code))."
+        }
+    }
 }
 
-/// Handles SSDP Discovery, XML Parsing, and AVTransport Control for DLNA Devices
-class DLNAService {
-    static let shared = DLNAService()
-    
-    // Published stream of discovered devices
-    @Published var discoveredDevices: [CastDevice] = []
-    
-    private var connectionGroup: NWConnectionGroup?
-    private var multicastListener: NWListener?
-    private var isScanning = false
-    
-    // SSDP Configuration
-    private let ssdpAddress = "239.255.255.250"
-    private let ssdpPort: UInt16 = 1900
-    
-    // Timer to clear stale devices
-    private var cleanupTimer: Timer?
-    
-    init() {}
-    
-    // MARK: - Discovery
-    
-    func startDiscovery() {
-        guard !isScanning else { return }
-        isScanning = true
-        print("DLNAService: Starting Discovery...")
-        
-        setupMulticastListener()
-        sendMSearch()
-        
-        cleanupTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
-            self?.sendMSearch()
+// Preserve service boundaries and handle namespaced, split XML text.
+private final class XMLNode: NSObject, XMLParserDelegate {
+    var name = ""
+    var text = ""
+    var children = [XMLNode]()
+    private var stack = [XMLNode]()
+
+    static func parse(_ data: Data) throws -> XMLNode {
+        let root = XMLNode()
+        let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = root
+        guard parser.parse(), let first = root.children.first else { throw DLNAError.invalidResponse }
+        return first
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attributeDict: [String: String]) {
+        let node = XMLNode()
+        node.name = elementName
+        (stack.last ?? self).children.append(node)
+        stack.append(node)
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) { stack.last?.text += string }
+    func parser(_ parser: XMLParser, foundCDATA data: Data) { stack.last?.text += String(decoding: data, as: UTF8.self) }
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        stack.removeLast()
+    }
+
+    subscript(_ key: String) -> String? {
+        children.first { $0.name == key }?.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func find(_ key: String) -> XMLNode? {
+        if name == key { return self }
+        for child in children {
+            if let result = child.find(key) { return result }
+        }
+        return nil
+    }
+}
+
+enum DLNACommand {
+    case load(URL, title: String = "Video", mime: String? = nil, duration: Int? = nil), play, pause, stop, seek(Int), transport, position, actions
+
+    var name: String {
+        switch self {
+        case .load: "SetAVTransportURI"
+        case .play: "Play"
+        case .pause: "Pause"
+        case .stop: "Stop"
+        case .seek: "Seek"
+        case .transport: "GetTransportInfo"
+        case .position: "GetPositionInfo"
+        case .actions: "GetCurrentTransportActions"
         }
     }
-    
-    func stopDiscovery() {
-        isScanning = false
-        print("DLNAService: Stopping Discovery")
-        
-        multicastListener?.cancel()
-        multicastListener = nil
-        
-        cleanupTimer?.invalidate()
-        cleanupTimer = nil
-    }
-    
-    // MARK: - Control (AVTransport)
-    
-    func loadMedia(url: URL, to device: CastDevice, completion: @escaping (Bool) -> Void) {
-        guard let controlURL = device.controlURL else {
-            completion(false)
-            return
-        }
-        
-        // 1. SetAVTransportURI
-        let soapBody = """
-        <u:SetAVTransportURI xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-            <InstanceID>0</InstanceID>
-            <CurrentURI>\(url.absoluteString)</CurrentURI>
-            <CurrentURIMetaData></CurrentURIMetaData>
-        </u:SetAVTransportURI>
-        """
-        
-        sendSOAPRequest(to: controlURL, action: "SetAVTransportURI", body: soapBody) { success in
-            if success {
-                // 2. Play
-                self.sendAction(.play, to: device, completion: completion)
-            } else {
-                completion(false)
+
+    var arguments: String {
+        switch self {
+        case .load(let url, let title, let mime, let duration):
+            func escaped(_ value: String) -> String {
+                value.replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
             }
+            let uri = escaped(url.absoluteString)
+            let length = duration.flatMap { $0 > 0 ? " duration=\"\(Self.clock($0))\"" : nil } ?? ""
+            let type = mime ?? (url.pathExtension.lowercased() == "mp4" ? "video/mp4" : "*")
+            let metadata = """
+            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1" parentID="0" restricted="1"><dc:title>\(escaped(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:\(type):*"\(length)>\(uri)</res></item></DIDL-Lite>
+            """
+            return "<CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData>\(escaped(metadata))</CurrentURIMetaData>"
+        case .play: return "<Speed>1</Speed>"
+        case .seek(let seconds): return "<Unit>REL_TIME</Unit><Target>\(Self.clock(seconds))</Target>"
+        default: return ""
         }
     }
-    
-    func sendAction(_ action: DLNAAction, to device: CastDevice, completion: @escaping (Bool) -> Void) {
-        guard let controlURL = device.controlURL else {
-            completion(false)
-            return
-        }
-        
-        let soapBody: String
-        
-        switch action {
-        case .play:
-            soapBody = """
-            <u:Play xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-                <InstanceID>0</InstanceID>
-                <Speed>1</Speed>
-            </u:Play>
-            """
-        case .pause:
-            soapBody = """
-            <u:Pause xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-                <InstanceID>0</InstanceID>
-            </u:Pause>
-            """
-        case .stop:
-            soapBody = """
-            <u:Stop xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
-                <InstanceID>0</InstanceID>
-            </u:Stop>
-            """
-        }
-        
-        sendSOAPRequest(to: controlURL, action: action.rawValue, body: soapBody, completion: completion)
+
+    static func clock(_ seconds: Int) -> String {
+        let s = max(0, seconds)
+        return String(format: "%02ld:%02ld:%02ld", s / 3600, s / 60 % 60, s % 60)
     }
-    
-    private func sendSOAPRequest(to urlString: String, action: String, body: String, completion: @escaping (Bool) -> Void) {
-        guard let url = URL(string: urlString) else {
-            completion(false)
-            return
+
+    static func seconds(_ value: String?) -> Int? {
+        guard let parts = value?.split(separator: ":", omittingEmptySubsequences: false), parts.count == 3,
+              let h = Int(parts[0]), (0...99999).contains(h), let m = Int(parts[1]), (0..<60).contains(m),
+              let s = Double(parts[2]), (0..<60).contains(s) else { return nil }
+        return h * 3600 + m * 60 + Int(s)
+    }
+}
+
+final class DLNAService {
+    static let shared = DLNAService()
+    @Published var discoveredDevices: [CastDevice] = []
+    @Published var discoveryError: String?
+    private var discovery: Task<Void, Never>?
+    private var pending = [URL: Task<Void, Never>]()
+    private let session: URLSession
+
+    init(session: URLSession = URLSession(configuration: .ephemeral)) { self.session = session }
+
+    func describe(_ url: URL) async throws -> CastDevice {
+        guard ["http","https"].contains(url.scheme), let host = url.host else { throw DLNAError.invalidResponse }
+        let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 5))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw DLNAError.invalidResponse }
+        let root = try XMLNode.parse(data)
+        let base = root["URLBase"].flatMap { URL(string: $0, relativeTo: url) } ?? url
+        guard let device = root.find("device"), let services = device.find("serviceList") else { throw DLNAError.invalidResponse }
+        for service in services.children {
+            guard let type = service["serviceType"],
+                  type.range(of: #"^urn:schemas-upnp-org:service:AVTransport:[0-9]+$"#, options: .regularExpression) != nil,
+                  let path = service["controlURL"], !path.isEmpty,
+                  let control = URL(string: path, relativeTo: base)?.absoluteURL,
+                  control.host == host, ["http","https"].contains(control.scheme) else { continue }
+            return CastDevice(uuid: device["UDN"] ?? url.absoluteString, name: device["friendlyName"] ?? host,
+                              modelName: device["modelName"] ?? "DLNA", host: host, port: url.port ?? 80,
+                              type: .dlna, location: url.absoluteString, controlURL: control.absoluteString, transportService: type)
         }
-        
-        var request = URLRequest(url: url)
+        throw DLNAError.invalidResponse
+    }
+
+    @discardableResult
+    func send(_ command: DLNACommand, to device: CastDevice) async throws -> [String:String] {
+        guard let url = device.controlURL.flatMap(URL.init(string:)) else { throw DLNAError.invalidResponse }
+        var request = URLRequest(url: url, timeoutInterval: 5)
         request.httpMethod = "POST"
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
-        request.setValue("\"urn:schemas-upnp-org:service:AVTransport:1#\(action)\"", forHTTPHeaderField: "SOAPACTION")
-        request.timeoutInterval = 5.0
-        
-        let envelope = """
+        let type = device.transportService
+        let name = command.name
+        request.setValue("\"\(type)#\(name)\"", forHTTPHeaderField: "SOAPACTION")
+        request.httpBody = Data("""
         <?xml version="1.0" encoding="utf-8"?>
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
-            <s:Body>
-                \(body)
-            </s:Body>
+        <s:Body><u:\(name) xmlns:u="\(type)"><InstanceID>0</InstanceID>\(command.arguments)</u:\(name)></s:Body>
         </s:Envelope>
-        """
-        
-        request.httpBody = envelope.data(using: .utf8)
-        
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            if let error = error {
-                print("DLNAService: SOAP Error (\(action)): \(error)")
-                completion(false)
-                return
-            }
-            
-            if let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) {
-                print("DLNAService: SOAP Success (\(action))")
-                completion(true)
-            } else {
-                print("DLNAService: SOAP Failed (\(action)) - Status: \((response as? HTTPURLResponse)?.statusCode ?? 0)")
-                if let data = data, let str = String(data: data, encoding: .utf8) {
-                    print("Response: \(str)")
-                }
-                completion(false)
-            }
-        }.resume()
+        """.utf8)
+        let (data, response) = try await session.data(for: request)
+        let root = try XMLNode.parse(data)
+        if let fault = root.find("Fault") { throw DLNAError.fault(fault.find("errorCode")?.text ?? "Fault") }
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let result = root.find(name + "Response") else { throw DLNAError.invalidResponse }
+        var values = [String:String]()
+        for child in result.children { values[child.name] = result[child.name] }
+        return values
     }
-    
-    // MARK: - Networking (Network.framework)
-    
-    private func setupMulticastListener() {
-        do {
-            let parameters = NWParameters.udp
-            parameters.allowLocalEndpointReuse = true
-            guard let localEndpoint = NWEndpoint.Port(rawValue: ssdpPort) else { return }
-            
-            self.multicastListener = try NWListener(using: parameters, on: localEndpoint)
-            
-            self.multicastListener?.newConnectionHandler = { [weak self] newConnection in
-                newConnection.start(queue: .global())
-                self?.receive(on: newConnection)
-            }
-            
-            self.multicastListener?.stateUpdateHandler = { state in
-                // print("Listener state: \(state)")
-            }
-            
-            self.multicastListener?.start(queue: .global())
-            
-        } catch {
-            print("DLNAService: Failed to create listener: \(error)")
-        }
-    }
-    
-    private func sendMSearch() {
-        let message = """
-        M-SEARCH * HTTP/1.1\r
-        HOST: \(ssdpAddress):\(ssdpPort)\r
-        MAN: "ssdp:discover"\r
-        MX: 3\r
-        ST: urn:schemas-upnp-org:service:AVTransport:1\r
-        \r
-        """
-        
-        guard let data = message.data(using: .utf8) else { return }
-        
-        let host = NWEndpoint.Host(ssdpAddress)
-        guard let port = NWEndpoint.Port(rawValue: ssdpPort) else { return }
-        
-        let parameters = NWParameters.udp
-        let connection = NWConnection(host: host, port: port, using: parameters)
-        
-        connection.start(queue: .global())
-        connection.send(content: data, completion: .contentProcessed { _ in
-            connection.cancel()
-        })
-    }
-    
-    private func receive(on connection: NWConnection) {
-        connection.receiveMessage { [weak self] (data, context, isComplete, error) in
-            if let data = data, !data.isEmpty, let message = String(data: data, encoding: .utf8) {
-                self?.handleSSDPResponse(message, from: connection.endpoint)
-            }
-            
-            if error == nil {
-                self?.receive(on: connection)
-            }
-        }
-    }
-    
-    // MARK: - Parsing
-    
-    private func handleSSDPResponse(_ response: String, from endpoint: NWEndpoint?) {
-        let lines = response.components(separatedBy: "\r\n")
-        var headers: [String: String] = [:]
-        
-        for line in lines {
-            let parts = line.split(separator: ":", maxSplits: 1).map { String($0) }
-            if parts.count == 2 {
-                headers[parts[0].uppercased()] = parts[1].trimmingCharacters(in: .whitespaces)
-            }
-        }
-        
-        guard let location = headers["LOCATION"] else { return }
-        let usn = headers["USN"] ?? location
-        
-        Task {
-            await parseDeviceDescription(location: location, usn: usn)
-        }
-    }
-    
-    private func parseDeviceDescription(location: String, usn: String) async {
-        guard let url = URL(string: location) else { return }
-        
-        do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            
-            let parser = DeviceXMLParser(data: data)
-            if parser.parse() {
-                let friendlyName = parser.friendlyName ?? "Unknown Device"
-                let modelName = parser.modelName ?? "Generic DLNA"
-                
-                // Construct Base URL if controlURL is relative
-                let fullControlURL: String?
-                if let control = parser.avTransportControlURL {
-                    if control.hasPrefix("http") {
-                        fullControlURL = control
-                    } else {
-                        fullControlURL = URL(string: control, relativeTo: url)?.absoluteString
+
+    // SSDP replies arrive on the ephemeral source port. Keep the same unconnected
+    // UDP socket for all responders, including TVs replying from another port.
+    func startDiscovery() {
+        guard discovery == nil else { return }
+        discoveredDevices.removeAll()
+        discoveryError = nil
+        discovery = Task {
+            let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { discoveryError = DLNAError.unavailable.localizedDescription; return }
+            defer { close(fd) }
+            var destination = sockaddr_in()
+            destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            destination.sin_family = sa_family_t(AF_INET)
+            destination.sin_port = UInt16(1900).bigEndian
+            destination.sin_addr.s_addr = inet_addr("239.255.255.250")
+            var tick = 0
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            while !Task.isCancelled {
+                if tick % 100 == 0 {
+                    for target in ["device:MediaRenderer:1", "service:AVTransport:1"] {
+                        let query = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:\(target)\r\n\r\n"
+                        let count = withUnsafePointer(to: &destination) { address in
+                            address.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
+                                sendto(fd, query, query.utf8.count, MSG_DONTWAIT, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
+                        }
+                        if count < 0 { discoveryError = DLNAError.unavailable.localizedDescription }
                     }
-                } else {
-                    fullControlURL = nil
                 }
-                
-                // Only add if we have a control URL (it's a renderer)
-                guard let finalControlURL = fullControlURL else { return }
-                
-                let device = CastDevice(
-                    uuid: usn,
-                    name: friendlyName,
-                    modelName: modelName,
-                    host: url.host ?? "",
-                    port: url.port ?? 80,
-                    type: .dlna,
-                    location: location,
-                    controlURL: finalControlURL
-                )
-                
-                DispatchQueue.main.async { [weak self] in
-                    self?.addOrUpdateDevice(device)
+                for _ in 0..<16 {
+                    var source = sockaddr_in()
+                    var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+                    let count = withUnsafeMutablePointer(to: &source) { address in
+                        address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            recvfrom(fd, &buffer, buffer.count, MSG_DONTWAIT, $0, &size)
+                        }
+                    }
+                    guard count > 0 else { break }
+                    let message = String(decoding: buffer.prefix(count), as: UTF8.self)
+                    if let url = Self.location(message), url.host == String(cString: inet_ntoa(source.sin_addr)) {
+                        discover(url)
+                    }
                 }
+                tick += 1
+                try? await Task.sleep(for: .milliseconds(100))
             }
-            
-        } catch {
-            // print("DLNAService: Failed to fetch description: \(error)")
         }
     }
-    
-    private func addOrUpdateDevice(_ device: CastDevice) {
-        if let index = discoveredDevices.firstIndex(where: { $0.uuid == device.uuid }) {
-            discoveredDevices[index] = device
-        } else {
-            print("DLNAService: Found Device: \(device.name)")
+
+    static func location(_ message: String) -> URL? {
+        guard message.hasPrefix("HTTP/1.1 200") else { return nil }
+        for line in message.components(separatedBy: .newlines) where line.lowercased().hasPrefix("location:") {
+            return URL(string: line.dropFirst(9).trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+
+    private func discover(_ url: URL) {
+        guard pending[url] == nil, !discoveredDevices.contains(where: { $0.location == url.absoluteString }) else { return }
+        pending[url] = Task {
+            defer { if !Task.isCancelled { pending[url] = nil } }
+            guard let device = try? await describe(url), !Task.isCancelled else { return }
+            discoveryError = nil
+            discoveredDevices.removeAll { $0.id == device.id }
             discoveredDevices.append(device)
         }
     }
-}
 
-// MARK: - Helper XML Parser
-class DeviceXMLParser: NSObject, XMLParserDelegate {
-    private let parser: XMLParser
-    
-    var friendlyName: String?
-    var modelName: String?
-    var avTransportControlURL: String?
-    
-    private var currentElement = ""
-    private var foundAVTransport = false
-    
-    init(data: Data) {
-        self.parser = XMLParser(data: data)
-        super.init()
-        self.parser.delegate = self
-    }
-    
-    func parse() -> Bool {
-        return parser.parse()
-    }
-    
-    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String : String] = [:]) {
-        currentElement = elementName
-    }
-    
-    func parser(_ parser: XMLParser, foundCharacters string: String) {
-        let content = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !content.isEmpty else { return }
-        
-        if currentElement == "friendlyName" && friendlyName == nil {
-            friendlyName = content
-        } else if currentElement == "modelName" && modelName == nil {
-            modelName = content
-        } else if currentElement == "serviceType" {
-            if content.contains("AVTransport") {
-                foundAVTransport = true
-            }
-        } else if currentElement == "controlURL" && foundAVTransport && avTransportControlURL == nil {
-            avTransportControlURL = content
-            foundAVTransport = false
-        }
-    }
-    
-    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        if elementName == "service" {
-            foundAVTransport = false
-        }
-        currentElement = ""
+    func stopDiscovery() {
+        discovery?.cancel()
+        discovery = nil
+        pending.values.forEach { $0.cancel() }
+        pending.removeAll()
     }
 }

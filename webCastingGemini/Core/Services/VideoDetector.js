@@ -82,23 +82,28 @@
     }
 
     var seenUrls = {};
-    function notifyVideoFound(src, type, mime) {
-        if (!src) return;
-        if (typeof src !== "string") return;
-        if (src.startsWith("data:")) return;
-        if (src.startsWith("blob:")) {
-            log("Ignoring blob src (MSE/DASH); waiting for manifest fetch:", src);
-            return;
+    function notifyVideoFound(src, type, mime, element) {
+        if (!src || typeof src !== "string") return;
+        try {
+            var parsed = new URL(src, document.baseURI);
+            if (!/^https?:$/.test(parsed.protocol) || /\.(json|m4s|ts|vtt|aac)$/i.test(parsed.pathname)) return;
+            src = parsed.href;
+        } catch (_) { return; }
+        var primary = false;
+        if (element) {
+            var rect = element.getBoundingClientRect();
+            if (rect.width <= 2 && rect.height <= 2 && element.paused) return;
+            primary = rect.width >= 180 && rect.height >= 100;
         }
         if (BLACKLIST_RE.test(src)) return;
 
         // De-dupe within this page lifetime
         var key = src + "|" + (mime || "");
-        if (seenUrls[key]) return;
-        seenUrls[key] = true;
+        if (seenUrls[key] >= (primary ? 2 : 1)) return;
+        seenUrls[key] = primary ? 2 : 1;
 
         post({
-            kind: "video",
+            kind: "video", primary: primary,
             url: src,
             type: type || "unknown",
             mime: mime || "",
@@ -118,7 +123,7 @@
         ["play", "loadedmetadata", "loadstart", "canplay"].forEach(function (ev) {
             node.addEventListener(ev, function () {
                 var src = this.currentSrc || this.src;
-                if (src) notifyVideoFound(src, "video." + ev);
+                if (src) notifyVideoFound(src, "video." + ev, "", this);
             });
         });
     }
@@ -128,11 +133,11 @@
         for (var i = 0; i < videos.length; i++) {
             attachListeners(videos[i]);
             var v = videos[i];
-            if (v.src) notifyVideoFound(v.src, "video.scan");
-            if (v.currentSrc) notifyVideoFound(v.currentSrc, "video.currentSrc");
+            if (v.src) notifyVideoFound(v.src, "video.scan", "", v);
+            if (v.currentSrc) notifyVideoFound(v.currentSrc, "video.currentSrc", "", v);
             var sources = v.getElementsByTagName("source");
             for (var j = 0; j < sources.length; j++) {
-                if (sources[j].src) notifyVideoFound(sources[j].src, "video.source");
+                if (sources[j].src) notifyVideoFound(sources[j].src, "video.source", "", v);
             }
         }
     }
@@ -140,17 +145,21 @@
     var observer = new MutationObserver(function (mutations) {
         for (var i = 0; i < mutations.length; i++) {
             var m = mutations[i];
+            if (m.type === "attributes" && /^(VIDEO|SOURCE)$/.test(m.target.tagName)) {
+                var video = m.target.closest("video");
+                if (video && m.target.src) notifyVideoFound(m.target.src, "src.changed", "", video);
+            }
             if (m.addedNodes) {
                 for (var j = 0; j < m.addedNodes.length; j++) {
                     var node = m.addedNodes[j];
                     if (node && node.tagName === "VIDEO") {
                         attachListeners(node);
-                        if (node.src) notifyVideoFound(node.src, "mutation");
+                        if (node.src) notifyVideoFound(node.src, "mutation", "", node);
                     } else if (node && node.querySelectorAll) {
                         var nested = node.querySelectorAll("video");
                         for (var k = 0; k < nested.length; k++) {
                             attachListeners(nested[k]);
-                            if (nested[k].src) notifyVideoFound(nested[k].src, "mutation.nested");
+                            if (nested[k].src) notifyVideoFound(nested[k].src, "mutation.nested", "", nested[k]);
                         }
                     }
                 }

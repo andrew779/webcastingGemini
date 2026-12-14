@@ -27,11 +27,12 @@ struct CastStatusPill: View {
                 
                 // Text
                 if let device = castingManager.connectedDevice {
-                    Text("Casting to \(device.name)")
+                    Text(castingManager.isCasting ? "DLNA · \(device.name)" : "Selected · \(device.name)")
                         .font(LiquidTheme.Fonts.caption)
                         .foregroundStyle(.white)
                 } else if castManager.isCasting {
-                     Text("AirPlay Active")
+                     Text(castManager.airPlayOutput.map { "AirPlay · \($0)" } ?? (castManager.externalPlayback ? "AirPlay Active" : "Playback Controls"))
+                        .lineLimit(1)
                         .font(LiquidTheme.Fonts.caption)
                         .foregroundStyle(.white)
                 } else {

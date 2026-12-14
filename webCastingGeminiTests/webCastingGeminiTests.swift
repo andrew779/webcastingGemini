@@ -1,16 +1,119 @@
-//
-//  webCastingGeminiTests.swift
-//  webCastingGeminiTests
-//
-//  Created by wzheng on 2025-11-19.
-//
-
+import Foundation
 import Testing
+@testable import webCastingGemini
 
-struct webCastingGeminiTests {
+private final class Renderer: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var commands = [String]()
+    nonisolated(unsafe) private static var state = "STOPPED"
+    nonisolated(unsafe) private static var time = "00:01:23"
+    static func history() -> [String] { lock.withLock { commands } }
 
-    @Test func example() async throws {
-        // Write your test here and use APIs like `#expect(...)` to check expected conditions.
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        var status = 200
+        let xml: String
+        if request.httpMethod == "GET" {
+            xml = """
+            <root><URLBase>http://tv.test:1234/upnp/</URLBase><device>
+            <friendlyName>Living &amp; Dining</friendlyName><UDN>uuid:test</UDN>
+            <serviceList><service><serviceType>Other</serviceType><controlURL>/wrong</controlURL></service>
+            <service><controlURL>control</controlURL><serviceType>urn:schemas-upnp-org:service:AVTransport:2</serviceType></service>
+            </serviceList></device></root>
+            """
+        } else {
+            let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
+            let action = String(header.dropLast().split(separator: "#").last ?? "")
+            let fields = Self.lock.withLock {
+                Self.commands.append(action)
+                switch action {
+                case "Play": Self.state = "PLAYING"
+                case "Pause": Self.state = "PAUSED_PLAYBACK"
+                case "Stop": Self.state = "STOPPED"
+                case "Seek": Self.time = "00:10:00"
+                case "GetPositionInfo": return "<RelTime>\(Self.time)</RelTime><TrackDuration>01:45:00</TrackDuration>"
+                case "GetTransportInfo": return "<CurrentTransportState>\(Self.state)</CurrentTransportState>"
+                case "GetCurrentTransportActions": return "<Actions>Play, Pause, Seek</Actions>"
+                default: break
+                }
+                return ""
+            }
+            var result = "<u:\(action)Response xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:2\">\(fields)</u:\(action)Response>"
+            if request.url?.path == "/reject" || !header.contains("AVTransport:2#") {
+                status = 500
+                result = "<s:Fault><detail><UPnPError><errorCode>710</errorCode></UPnPError></detail></s:Fault>"
+            }
+            xml = "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body>\(result)</s:Body></s:Envelope>"
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(xml.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+struct CastingTests {
+    @Test func discoveryAndTime() {
+        #expect(DLNAService.location("HTTP/1.1 200 OK\r\nLoCaTion: http://tv.test/root.xml\r\n")?.path == "/root.xml")
+        #expect(DLNAService.location("NOTIFY * HTTP/1.1\r\nLOCATION: http://tv.test/") == nil)
+        #expect(DLNACommand.seconds("101:02:03.999") == 363723)
+        #expect(DLNACommand.seconds("NOT_IMPLEMENTED") == nil)
+        #expect(DLNACommand.seconds("00:60:00") == nil)
+        #expect(DLNACommand.seek(600).arguments == "<Unit>REL_TIME</Unit><Target>00:10:00</Target>")
+        let payload = DLNACommand.load(URL(string: "https://test.example/a.mp4")!, title: "A & B", duration: 100).arguments
+        #expect(payload.contains("A &amp;amp; B"))
+        #expect(payload.contains("http-get:*:video/mp4:*"))
+        #expect(payload.contains("00:01:40"))
+        #expect(DLNACommand.load(URL(string: "https://test.example/a?x=1&y=2")!).arguments.contains("x=1&amp;y=2"))
     }
 
+    private func waitFor(_ condition: () -> Bool) async throws {
+        for _ in 0..<150 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(condition())
+    }
+
+    @Test func playback() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Renderer.self]
+        let service = DLNAService(session: URLSession(configuration: config))
+        let tv = try await service.describe(URL(string: "http://tv.test/desc.xml")!)
+        #expect(tv.name == "Living & Dining")
+        #expect(tv.controlURL == "http://tv.test:1234/upnp/control")
+        let manager = CastingManager(service: service)
+        manager.connect(to: tv)
+        manager.cast(DetectedVideo(title: "Movie", url: URL(string: "https://test.example/movie.mp4")!, quality: "MP4", isPreferred: false))
+        try await waitFor { manager.isPlaying && manager.canSeek }
+        #expect(manager.duration == 6300 && manager.position == 83)
+        #expect(Array(Renderer.history().filter { !$0.hasPrefix("Get") }.prefix(2)) == ["SetAVTransportURI","Play"])
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        manager.seek(600)
+        try await waitFor { manager.position == 600 }
+        manager.play()
+        try await waitFor { manager.isPlaying }
+        // A second sender should recover the control bar without loading again.
+        let restored = CastingManager(service: service)
+        restored.connect(to: tv)
+        try await waitFor { restored.isPlaying && restored.position == 600 }
+        #expect(restored.canSeek)
+        #expect(Renderer.history().filter { $0 == "SetAVTransportURI" }.count == 1)
+        restored.disconnect()
+        try await waitFor { restored.connectedDevice == nil }
+        manager.disconnect()
+        try await waitFor { manager.connectedDevice == nil }
+        #expect(Renderer.history().last == "Stop")
+        #expect(!manager.isCasting && !manager.canSeek)
+        let rejecting = CastDevice(uuid: "other", name: "TV", modelName: "", host: tv.host, port: 80,
+                                   type: .dlna, location: nil, controlURL: "http://tv.test/reject")
+        do {
+            try await service.send(.seek(5), to: rejecting)
+            Issue.record("Expected a SOAP fault")
+        } catch DLNAError.fault(let code) { #expect(code == "710") }
+    }
 }

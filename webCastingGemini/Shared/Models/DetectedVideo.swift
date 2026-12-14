@@ -8,6 +8,7 @@ struct DetectedVideo: Identifiable, Hashable {
     let isPreferred: Bool
     let referer: String?
     let userAgent: String?
+    var primary = false
     var metadata: VideoMetadata?
 
     init(title: String,

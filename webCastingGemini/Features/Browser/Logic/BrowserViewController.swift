@@ -91,6 +91,8 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                     if self.webView.canGoForward { self.webView.goForward() }
                 case .reload:
                     self.webView.reload()
+                case .pausePageMedia:
+                    self.webView.pauseAllMediaPlayback(completionHandler: nil)
                 case .stop:
                     self.webView.stopLoading()
                 }
@@ -165,7 +167,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                             pageTitle: title,
                             referer: pageURL,
                             userAgent: userAgent,
-                            mimeHint: mime)
+                            mimeHint: mime, primary: body["primary"] as? Bool ?? false)
         }
     }
 
@@ -173,19 +175,22 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                          pageTitle: String,
                          referer: String?,
                          userAgent: String?,
-                         mimeHint: String) {
+                         mimeHint: String, primary: Bool) {
+        guard ["https", "http"].contains(url.scheme), url.host != nil,
+              !["m4s","ts","vtt","aac","json"].contains(url.pathExtension.lowercased()) else { return }
+        let generation = viewModel?.generation
         // Optimization: If it looks like HLS/MP4 (or the page already told us the MIME),
         // trust it without a HEAD request — many CDNs 403 a HEAD without correct Referer.
         let lowerURL = url.absoluteString.lowercased()
         let trustedExt = lowerURL.contains(".m3u8") || lowerURL.contains(".mpd")
-            || lowerURL.contains(".mp4") || lowerURL.contains(".m4s")
+            || lowerURL.contains(".mp4")
             || lowerURL.contains(".webm") || lowerURL.contains(".flv")
         let trustedMime = mimeHint.lowercased().contains("mpegurl")
             || mimeHint.lowercased().contains("mp4")
             || mimeHint.lowercased().contains("dash")
             || mimeHint.lowercased().hasPrefix("video/")
         if trustedExt || trustedMime {
-            self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: mimeHint)
+            self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: mimeHint, primary: primary, generation: generation)
             return
         }
 
@@ -203,7 +208,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             let contentType = (httpResponse.allHeaderFields["Content-Type"] as? String ?? "").lowercased()
 
             if contentType.contains("video") || contentType.contains("mpegurl") || contentType.contains("dash+xml") {
-                self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: contentType)
+                self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: contentType, primary: primary, generation: generation)
             }
         }.resume()
     }
@@ -212,8 +217,9 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                         pageTitle: String,
                         referer: String?,
                         userAgent: String?,
-                        contentType: String) {
+                        contentType: String, primary: Bool, generation: UUID?) {
         DispatchQueue.main.async {
+            guard self.viewModel?.generation == generation else { return }
             let resolvedTitle: String = {
                 if !pageTitle.isEmpty { return pageTitle }
                 return self.webView.title?.isEmpty == false ? self.webView.title! : "Detected Video"
@@ -225,7 +231,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             else if lower.contains(".mp4") || contentType.contains("mp4") { quality = "MP4" }
             else { quality = "Auto" }
 
-            let video = DetectedVideo(
+            var video = DetectedVideo(
                 title: resolvedTitle,
                 url: validUrl,
                 quality: quality,
@@ -233,6 +239,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                 referer: referer,
                 userAgent: userAgent
             )
+            video.primary = primary
             self.viewModel?.addDetectedVideo(video)
         }
     }

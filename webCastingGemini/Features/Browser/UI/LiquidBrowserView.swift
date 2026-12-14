@@ -1,8 +1,10 @@
+import Combine
 import SwiftUI
 import WebKit
 import AVKit
 
 struct LiquidBrowserView: View {
+    @ObservedObject private var dlna = CastingManager.shared
     @StateObject private var viewModel = BrowserViewModel()
     @StateObject private var castManager = CastManager.shared
     @State private var urlInput: String = ""
@@ -45,7 +47,7 @@ struct LiquidBrowserView: View {
                     .allowsHitTesting(false) // Critical: Let touches pass through the empty space
                 
                 // Now Playing Controls
-                if CastingManager.shared.isCasting {
+                if dlna.isCasting {
                     DLNAControlBar()
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                         .padding(.bottom, 8)
@@ -56,7 +58,7 @@ struct LiquidBrowserView: View {
                 }
                 
                 // Floating Cast Pill
-                if !viewModel.detectedVideos.isEmpty || CastingManager.shared.connectedDevice != nil || castManager.isCasting {
+                Group {
                     CastStatusPill {
                         isVideoSheetPresented = true
                     }
@@ -85,6 +87,18 @@ struct LiquidBrowserView: View {
                 }
             }
             .ignoresSafeArea(.keyboard)
+            .onChange(of: dlna.isCasting) { _, active in
+                if active { isVideoSheetPresented = false }
+            }
+            .onChange(of: dlna.isPlaying) { _, playing in
+                if playing { viewModel.actionSubject.send(.pausePageMedia) }
+            }
+            .onChange(of: castManager.externalPlayback) { _, external in
+                if external { viewModel.actionSubject.send(.pausePageMedia) }
+            }
+            .alert("DLNA", isPresented: Binding(get: { dlna.error != nil }, set: { if !$0 { dlna.error = nil } })) {
+                Button("OK") { dlna.error = nil }
+            } message: { Text(dlna.error ?? "") }
             
             // 3. Sheet Layer
             if isVideoSheetPresented {
@@ -97,9 +111,9 @@ struct LiquidBrowserView: View {
                 VideoDetectionSheet(
                     videos: viewModel.detectedVideos,
                     onCast: { video in
-                        // Trigger Casting (proxied if Referer/UA were captured)
-                        if let _ = CastingManager.shared.connectedDevice {
-                            CastingManager.shared.cast(video)
+                        // Use the explicitly selected renderer, otherwise AVPlayer.
+                        if dlna.connectedDevice != nil {
+                            dlna.cast(video, relay: dlna.useRelay)
                         } else {
                             CastManager.shared.castVideo(video)
                         }

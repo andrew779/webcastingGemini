@@ -22,6 +22,7 @@ class BrowserViewModel: ObservableObject {
         case goForward
         case reload
         case stop
+        case pausePageMedia
     }
     
     let actionSubject = PassthroughSubject<BrowserAction, Never>()
@@ -55,7 +56,10 @@ class BrowserViewModel: ObservableObject {
     
     // Called when navigation completes (from VC)
     // Called when navigation starts (from VC)
+    private(set) var generation = UUID()
+
     func didStartNavigation() {
+        generation = UUID()
         isLoading = true
         // Clear detected videos from previous session/page
         detectedVideos.removeAll()
@@ -67,18 +71,15 @@ class BrowserViewModel: ObservableObject {
     }
     
     func addDetectedVideo(_ video: DetectedVideo) {
-        guard !detectedVideos.contains(where: { $0.url == video.url }) else { return }
-        // Manifests (HLS/DASH) always sort above progressive/unknown — those are
-        // what the user actually wants to cast. Within each tier, newest first.
-        if video.isPreferred {
-            if let firstNonPreferred = detectedVideos.firstIndex(where: { !$0.isPreferred }) {
-                detectedVideos.insert(video, at: firstNonPreferred)
-            } else {
-                detectedVideos.insert(video, at: 0)
+        if let index = detectedVideos.firstIndex(where: { $0.url == video.url }) {
+            if video.primary && !detectedVideos[index].primary {
+                detectedVideos[index].primary = true
+                resort()
             }
-        } else {
-            detectedVideos.append(video)
+            return
         }
+        detectedVideos.insert(video, at: 0)
+        resort()
         probeMetadata(for: video)
     }
 
@@ -97,15 +98,16 @@ class BrowserViewModel: ObservableObject {
         resort()
     }
 
-    /// Within each tier (preferred first), sort longer videos before shorter
-    /// ones so a 33-min real video naturally floats above a 13-sec ad.
-    /// Items without a duration yet keep their existing position via stable sort.
     private func resort() {
         detectedVideos.sort { a, b in
-            if a.isPreferred != b.isPreferred { return a.isPreferred && !b.isPreferred }
             let da = a.metadata?.duration ?? -1
             let db = b.metadata?.duration ?? -1
-            return da > db
+            let shortA = da >= 0 && da < 60
+            let shortB = db >= 0 && db < 60
+            if shortA != shortB { return !shortA }
+            if a.primary != b.primary { return a.primary }
+            if da != db { return da > db }
+            return a.isPreferred && !b.isPreferred
         }
     }
 }

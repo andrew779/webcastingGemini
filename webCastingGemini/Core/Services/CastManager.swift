@@ -8,6 +8,15 @@ import WebKit
 class CastManager: NSObject, ObservableObject {
     static let shared = CastManager()
     
+    @Published var externalPlayback = false
+    @Published private(set) var airPlayOutput: String?
+    private func refreshOutput() {
+        let output = AVAudioSession.sharedInstance().currentRoute.outputs.first { $0.portType == .airPlay }
+        if airPlayOutput != output?.portName { airPlayOutput = output?.portName }
+    }
+
+    private var routeObservation: NSKeyValueObservation?
+    private var playbackTimer: Timer?
     @Published var isCasting: Bool = false
     @Published var currentVideoURL: URL?
     @Published var player: AVPlayer?
@@ -18,10 +27,8 @@ class CastManager: NSObject, ObservableObject {
     }
     
     func castVideo(_ video: DetectedVideo) {
-        // If the source needs a Referer/UA, route through the local proxy
-        // so the AirPlay receiver (or AVPlayer itself) gets a hostname it can fetch.
-        let playbackURL = VideoProxyServer.shared.proxiedURL(for: video)
-        print("CastManager: Casting \(video.url) via \(playbackURL)")
+        stopCasting()
+        let playbackURL = CastingManager.shared.useRelay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
         self.currentVideoURL = playbackURL
 
         // Ensure Audio Session is set
@@ -38,6 +45,12 @@ class CastManager: NSObject, ObservableObject {
         self.player?.allowsExternalPlayback = true
         self.player?.preventsDisplaySleepDuringVideoPlayback = true
         
+        routeObservation = player?.observe(\.isExternalPlaybackActive, options: [.initial, .new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard self?.player === player else { return }
+                self?.externalPlayback = player.isExternalPlaybackActive
+            }
+        }
         // Monitor status
         self.player?.addObserver(self, forKeyPath: "currentItem.status", options: [.new, .initial], context: nil)
         self.player?.addObserver(self, forKeyPath: "currentItem.error", options: [.new, .initial], context: nil)
@@ -56,7 +69,7 @@ class CastManager: NSObject, ObservableObject {
     }
     
     private func thisStartTimer() {
-        Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+        playbackTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
             guard let self = self, self.isCasting else {
                 timer.invalidate()
                 return
@@ -86,6 +99,12 @@ class CastManager: NSObject, ObservableObject {
     }
     
     func stopCasting() {
+        playbackTimer?.invalidate()
+        routeObservation = nil
+        externalPlayback = false
+        airPlayOutput = nil
+        player?.removeObserver(self, forKeyPath: "currentItem.status")
+        player?.removeObserver(self, forKeyPath: "currentItem.error")
         self.player?.pause()
         self.player = nil
         self.isCasting = false
@@ -153,6 +172,7 @@ class CastManager: NSObject, ObservableObject {
     
     // Call this periodically or when state changes
     func updatePlaybackState() {
+        refreshOutput()
         guard let player = player, let currentItem = player.currentItem else { return }
         
         var nowPlayingInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [String: Any]()

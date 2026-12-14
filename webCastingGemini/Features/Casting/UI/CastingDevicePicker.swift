@@ -4,9 +4,39 @@ struct CastingDevicePicker: View {
     @ObservedObject var manager = CastingManager.shared
     @Environment(\.presentationMode) var presentationMode
     
+    @State private var address = ""
+    @State private var manualError: String?
+    @State private var loading = false
     var body: some View {
         NavigationView {
             List {
+                Section("DLNA") {
+                    if manager.connectedDevice != nil {
+                        Button("Disconnect and use AirPlay / local player") {
+                            manager.disconnect()
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                    }
+                    if let error = manager.discoveryError { Text(error).font(.caption) }
+                    if !manager.isCasting {
+                        TextField("http://TV-IP:port/description.xml", text: $address)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button("Connect via device description URL") {
+                            guard let url = URL(string: address) else { return }
+                            loading = true
+                            Task {
+                                defer { loading = false }
+                                do {
+                                    let device = try await DLNAService.shared.describe(url)
+                                    guard presentationMode.wrappedValue.isPresented else { return }
+                                    manager.connect(to: device)
+                                    presentationMode.wrappedValue.dismiss()
+                                } catch { manualError = error.localizedDescription }
+                            }
+                        }.disabled(address.isEmpty || loading)
+                        if let manualError { Text(manualError).font(.caption) }
+                    }
+                }
                 if manager.discoveredDevices.isEmpty {
                     VStack(alignment: .center, spacing: 12) {
                         ProgressView()
@@ -47,6 +77,7 @@ struct CastingDevicePicker: View {
                         }
                         .padding(.vertical, 4)
                     }
+                    .disabled(manager.isCasting || loading)
                     .foregroundColor(.primary)
                 }
                 .listRowBackground(Color.clear)
@@ -61,6 +92,7 @@ struct CastingDevicePicker: View {
                 manager.stopScanning()
                 presentationMode.wrappedValue.dismiss()
             })
+            .onDisappear { manager.stopScanning() }
             .onAppear {
                 manager.startScanning()
             }

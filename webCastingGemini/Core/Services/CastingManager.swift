@@ -1,122 +1,190 @@
 import Foundation
 import Combine
 
-class CastingManager: ObservableObject {
+final class CastingManager: ObservableObject {
     static let shared = CastingManager()
-    
-    @Published var discoveredDevices: [CastDevice] = []
-    @Published var connectedDevice: CastDevice?
-    @Published var isScanning = false
-    @Published var isCasting = false
-    
-    // Playback State
-    @Published var isPlaying = false
-    @Published var currentMediaURL: URL?
-    
-    private var cancellables = Set<AnyCancellable>()
-    private let dlnaService = DLNAService.shared
-    
-    private init() {
-        setupBindings()
+    @Published private(set) var discoveredDevices: [CastDevice] = []
+    @Published private(set) var connectedDevice: CastDevice?
+    @Published private(set) var discoveryError: String?
+    @Published private(set) var title = ""
+    @Published private(set) var position = 0
+    @Published private(set) var duration = 0
+    @Published private(set) var hasPosition = false
+    @Published private(set) var seekAllowed = true
+    @Published private(set) var busy = false
+    @Published var useRelay = false
+    @Published var error: String?
+
+    var isCasting: Bool { connectedDevice.map { $0.state != .connected } ?? false }
+    var isPlaying: Bool { connectedDevice?.state == .playing }
+    var canSeek: Bool { seekAllowed && hasPosition && duration > 0 && !busy }
+    private let service: DLNAService
+    private var poll: Task<Void,Never>?
+    private var operation: Task<Void,Never>?
+    private var revision = UUID()
+
+    init(service: DLNAService = .shared) {
+        self.service = service
+        service.$discoveredDevices.assign(to: &$discoveredDevices)
+        service.$discoveryError.assign(to: &$discoveryError)
     }
-    
-    private func setupBindings() {
-        dlnaService.$discoveredDevices
-            .receive(on: RunLoop.main)
-            .assign(to: \.discoveredDevices, on: self)
-            .store(in: &cancellables)
-    }
-    
-    // MARK: - Discovery
-    
-    func startScanning() {
-        isScanning = true
-        dlnaService.startDiscovery()
-    }
-    
-    func stopScanning() {
-        isScanning = false
-        dlnaService.stopDiscovery()
-    }
-    
-    // MARK: - Session
-    
+
+    func startScanning() { service.startDiscovery() }
+    func stopScanning() { service.stopDiscovery() }
+
     func connect(to device: CastDevice) {
-        // DLNA is stateless, but we simulate a connection 
-        // by setting it as the active target.
-        self.connectedDevice = device
-        self.connectedDevice?.state = .connected
-        // Stop scanning to save battery/network
-        // stopScanning() 
+        guard !isCasting, !busy else { return }
+        invalidate()
+        connectedDevice = device
+        connectedDevice?.state = .connected
+        error = nil
+        // A renderer can keep playing after the sender exits. Selecting it
+        // should restore controls without replacing or restarting the stream.
+        let token = revision
+        operation = Task {
+            guard !Task.isCancelled, let info = try? await service.send(.transport, to: device),
+                  revision == token, !Task.isCancelled else { return }
+            switch info["CurrentTransportState"] {
+            case "PLAYING": connectedDevice?.state = .playing
+            case "PAUSED_PLAYBACK": connectedDevice?.state = .paused
+            case "TRANSITIONING": connectedDevice?.state = .buffering
+            default: return
+            }
+            title = "Now playing on TV"
+            watch(device, token: token)
+        }
     }
-    
+
+    private func invalidate() {
+        revision = UUID()
+        poll?.cancel()
+        operation?.cancel()
+        busy = false
+    }
+
+    private func reset() {
+        invalidate()
+        connectedDevice?.state = .connected
+        position = 0
+        duration = 0
+        hasPosition = false
+        seekAllowed = true
+        title = ""
+    }
+
     func disconnect() {
-        self.connectedDevice = nil
-        self.isCasting = false
-        // Ideally send Stop command
-        stop()
+        guard isCasting else { reset(); connectedDevice = nil; return }
+        perform(.stop, disconnect: true)
     }
-    
-    // MARK: - Playback Control
-    
-    func cast(_ video: DetectedVideo) {
+
+    func cast(_ video: DetectedVideo, relay: Bool = false) {
+        guard connectedDevice != nil, !busy else { return }
+        let url = relay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
+        if relay && (url == video.url || url.host == "127.0.0.1") {
+            error = "No reachable relay. Check Wi-Fi or turn off relay."
+            return
+        }
+        let replacing = isCasting
+        CastManager.shared.stopCasting()
+        reset()
+        title = video.title
+        connectedDevice?.state = .connecting
+        let mime = video.quality == "HLS" ? "application/vnd.apple.mpegurl" : (video.quality == "MP4" ? "video/mp4" : nil)
+        let length = video.metadata?.duration.flatMap { (0..<8640000).contains($0) ? Int($0) : nil }
+        perform(.load(url, title: title, mime: mime, duration: length), replacing: replacing)
+    }
+
+    func play() { perform(.play) }
+    func pause() { perform(.pause) }
+    func stop() { perform(.stop) }
+    func seek(_ seconds: Int) {
+        guard canSeek else { return }
+        perform(.seek(min(duration, max(0, seconds))))
+    }
+
+    private func perform(_ command: DLNACommand, disconnect: Bool = false, replacing: Bool = false) {
         guard let device = connectedDevice else { return }
-
-        // Always go through the proxy when we captured headers, so the TV
-        // receives the manifest with a hostname it can reach (and segments
-        // get fetched with the original Referer).
-        let playbackURL = VideoProxyServer.shared.proxiedURL(for: video)
-        self.currentMediaURL = playbackURL
-        self.isCasting = true
-
-        // Optimistic UI
-        self.connectedDevice?.state = .connecting
-
-        dlnaService.loadMedia(url: playbackURL, to: device) { [weak self] success in
-            DispatchQueue.main.async {
-                if success {
-                    self?.connectedDevice?.state = .playing
-                    self?.isPlaying = true
-                } else {
-                    self?.connectedDevice?.state = .connected
-                    self?.isCasting = false // Failed
+        if busy, command.name != "Stop" { return }
+        invalidate()
+        let token = revision
+        busy = true
+        error = nil
+        operation = Task {
+            do {
+                if replacing {
+                    _ = try? await service.send(.stop, to: device)
+                    guard revision == token else { return }
                 }
+                try await service.send(command, to: device)
+                guard revision == token else { return }
+                if case .stop = command {
+                    reset()
+                    if disconnect { connectedDevice = nil }
+                    return
+                }
+                if case .load = command {
+                    try await service.send(.play, to: device)
+                    guard revision == token else { return }
+                    connectedDevice?.state = .buffering
+                }
+            } catch {
+                guard revision == token else { return }
+                self.error = error.localizedDescription
+                if case .load = command { reset(); return }
+                if case .seek = command, case DLNAError.fault(let code) = error,
+                   ["401","710","731"].contains(code) { seekAllowed = false }
+                if disconnect { reset(); connectedDevice = nil; return }
             }
+            busy = false
+            watch(device, token: token)
         }
     }
 
-    /// Back-compat shim for any existing call sites that still pass a bare URL.
-    func cast(videoURL: URL, title: String = "") {
-        let video = DetectedVideo(title: title, url: videoURL, quality: "Auto", isPreferred: false)
-        cast(video)
-    }
-    
-    func play() {
-        guard let device = connectedDevice else { return }
-        dlnaService.sendAction(.play, to: device) { [weak self] success in
-            if success {
-                DispatchQueue.main.async { self?.isPlaying = true }
-            }
-        }
-    }
-    
-    func pause() {
-        guard let device = connectedDevice else { return }
-        dlnaService.sendAction(.pause, to: device) { [weak self] success in
-            if success {
-                DispatchQueue.main.async { self?.isPlaying = false }
-            }
-        }
-    }
-    
-    func stop() {
-        guard let device = connectedDevice else { return }
-        dlnaService.sendAction(.stop, to: device) { [weak self] success in
-            if success {
-                DispatchQueue.main.async {
-                     self?.isPlaying = false
-                     self?.isCasting = false
+    private func watch(_ device: CastDevice, token: UUID) {
+        poll = Task { [weak self, service] in
+            var attempts = 0
+            var failures = 0
+            while !Task.isCancelled {
+                guard let self, revision == token else { return }
+                do {
+                    let info = try await service.send(.transport, to: device)
+                    guard revision == token else { return }
+                    switch info["CurrentTransportState"] {
+                    case "PLAYING": connectedDevice?.state = .playing
+                    case "PAUSED_PLAYBACK": connectedDevice?.state = .paused
+                    case "STOPPED","NO_MEDIA_PRESENT":
+                        if connectedDevice?.state != .buffering || attempts >= 3 {
+                            if connectedDevice?.state == .buffering { error = "TV could not start this video." }
+                            reset()
+                            return
+                        }
+                    case "TRANSITIONING": connectedDevice?.state = .buffering
+                    default: throw DLNAError.invalidResponse
+                    }
+                    failures = 0
+                    if isPlaying || connectedDevice?.state == .paused {
+                        let values = try? await service.send(.position, to: device)
+                        guard revision == token else { return }
+                        let elapsed = DLNACommand.seconds(values?["RelTime"])
+                        hasPosition = elapsed != nil
+                        position = elapsed ?? 0
+                        duration = DLNACommand.seconds(values?["TrackDuration"]) ?? 0
+                        if attempts % 10 == 0, let actions = try? await service.send(.actions, to: device)["Actions"],
+                           revision == token, !actions.isEmpty {
+                            seekAllowed = actions.uppercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "SEEK" }
+                        }
+                    }
+                } catch {
+                    guard revision == token else { return }
+                    failures += 1
+                    if failures >= 3 {
+                        self.error = "Lost contact with the TV. Playback may continue."
+                        reset()
+                        return
+                    }
                 }
+                attempts += 1
+                try? await Task.sleep(for: .seconds(1))
             }
         }
     }

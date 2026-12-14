@@ -3,12 +3,25 @@ import SwiftUI
 
 
 struct VideoDetectionSheet: View {
+    @ObservedObject private var dlna = CastingManager.shared
     let videos: [DetectedVideo]
     var onCast: (DetectedVideo) -> Void
     var onCancel: () -> Void
     
     @State private var showDevicePicker = false
     
+    @State private var showAll = false
+
+    // Network observations can surface a hidden placeholder before layout.
+    // Keep short clips accessible and never hide the only available source.
+    private var mainVideos: [DetectedVideo] {
+        guard videos.contains(where: { ($0.metadata?.duration ?? 0) >= 60 }) else { return videos }
+        return videos.filter { video in
+            guard let seconds = video.metadata?.duration else { return true }
+            return seconds > 2 || video.primary
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Drag Handle
@@ -28,14 +41,13 @@ struct VideoDetectionSheet: View {
                 
                 HStack(spacing: 16) {
                     // Native AirPlay Picker
-                    RoutePickerView()
-                        .frame(width: 30, height: 30)
+                    if dlna.connectedDevice == nil { RoutePickerView().frame(width: 30, height: 30) }
                     
                     // DLNA Connect Button
                     Button(action: { showDevicePicker = true }) {
-                        Image(systemName: CastingManager.shared.connectedDevice != nil ? "tv.fill" : "tv")
+                        Image(systemName: dlna.connectedDevice != nil ? "tv.fill" : "tv")
                             .font(.title2)
-                            .foregroundStyle(CastingManager.shared.connectedDevice != nil ? .blue : .secondary)
+                            .foregroundStyle(dlna.connectedDevice != nil ? .blue : .secondary)
                     }
                     
                     // Close Button
@@ -55,9 +67,20 @@ struct VideoDetectionSheet: View {
             Divider()
                 .background(.white.opacity(0.2))
             
+            if let device = dlna.connectedDevice {
+                Text("DLNA · \(device.name)").font(.headline)
+                Button("Disconnect DLNA") { dlna.disconnect() }
+            }
+            Toggle("Relay through this device", isOn: $dlna.useRelay).padding(.horizontal)
+            if videos.isEmpty { Text("Play a video on the page to detect it.").padding() }
             // Unified List
-            List(videos) { video in
-                Button(action: { onCast(video) }) {
+            if mainVideos.count < videos.count {
+                Button(showAll ? "Hide short clips" : "Show short clips (\(videos.count - mainVideos.count))") {
+                    showAll.toggle()
+                }
+            }
+            List(showAll ? videos : mainVideos) { video in
+                Button(action: { if !dlna.busy { onCast(video) } }) {
                     HStack(spacing: 12) {
                         // Info
                         VStack(alignment: .leading, spacing: 4) {

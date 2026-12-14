@@ -1,0 +1,84 @@
+# Web Caster 实施方案 ｜ 先让用户选中的那一集在电视播放
+
+2026-12-13 · 代码基线 `b668d55` · iPhone 和 Mac Catalyst → Apple TV / AirPlay 电视
+
+> 后续变更已同时纳入 DLNA。本文中的问题分析描述 b668d55 基线，最新实现及验收范围见末节。
+
+## 先做的产品决策
+
+保留 WKWebView、AVPlayer、系统 AirPlay 选择器和 SwiftUI 控制条。首版只承诺可直接播放的 HLS 点播和兼容 MP4。用户在网页选片，App 显示一张“片名 · 时长 · 从 12:34 继续”的卡片和系统 AirPlay 按钮。低置信度时允许手选，技术细节放进诊断页。切走网页仍能控制播放。网站限制外放或没有可独立播放的源时明确说明，保留网页播放。
+
+[Web Video Caster 的接收端说明](https://www.webvideocaster.com/receivers)展示了专用接收端和 DLNA 的能力差异。当前目标可先用系统 AirPlay 验证，无需安装电视 App。若以后要求手机完全退出后电视继续独立播放，再评估 tvOS 接收端和配对控制协议。只有 AirPlay 的第三方电视无法直接运行 tvOS App。
+
+## 复现实验
+
+iOS Simulator 和 Mac Catalyst 分别用 xcodebuild、关闭签名构建成功，模拟器包内存在 VideoDetector.js。单元测试仍是空模板。另用临时 macOS WKWebView、非持久会话、项目 Mac 分支的 iPad UA、主框架和子框架文档开始时注入仓库原脚本，观察公开页面。未登录，未使用用户 Cookie。这个环境可复查候选，不能代表 iPhone 或电视。
+
+| 样本 | JS 上报与 DOM | 独立验证 |
+|---|---|---|
+| [首页](https://www.kubb.tv/) | 未选片已收到 empty2.mp4、manifest.json | 前者通过 Swift 扩展名检查，后者需 HEAD，不能断言两者均显示 |
+| [想你了](https://www.kubb.tv/play/BL5xeuA2lT5) 和 [什么意思夫妇](https://www.kubb.tv/play/0x7GWFhIUyL) | 两页各有 840×473 的 m3u8、1×1 的 mp4、无源元素。正片线索来自 video.scan | 不加自定义 Referer、UA 或 Cookie，两个清单均返回 200，含 EXTINF 和 ENDLIST。AVURLAsset 均报告可播放，时长约 6354 和 6477 秒 |
+
+**关键反例**　采样时主元素的 src 已有清单，但 currentSrc 为空、readyState 为 0、paused 为真。若规定必须触发 playing 才检测，就会丢掉这两例。反过来，看到 mp4 就展示会在首页误报。应同时接收“已选中但尚未播放”和“正在播放”两类证据。尺寸用于比较，不能写死像素或文件名。
+
+第二轮将同一脚本发现的 HLS 原始地址传入静音 AVPlayer，关闭外部播放，约第 7 秒请求精确跳转至 600 秒。两次 seek 都返回 true，且时间继续推进。未审看内容、未人工核对音画，也没验证接收端取流、长播、切集和锁屏。地址可能随访问时间、地区、账户和设备变化。
+
+| 页面 | AV 时长 | 跳转前 | 跳转约 2 秒后 | 最后采样 |
+|---|---:|---:|---:|---:|
+| 想你了 | 6477.42 s | 6.64 s | 601.76 s | 608.97 s |
+| 什么意思夫妇 | 6354.43 s | 6.87 s | 601.89 s | 609.28 s |
+
+## 根因与修改顺序
+
+### 1　把候选关联到网页里的播放器
+
+* `Core/Services/VideoDetector.js` 的 MutationObserver 监听了属性变化，回调只处理 addedNodes。旧元素换 src 容易等到 5 秒轮询。seenUrls 用 URL 和 MIME 去重，会吞掉后续同源 play 的更强证据。fetch/XHR 主要看地址特征，MSE 取最近的疑似清单，无法保证与该播放器有关。
+* `BrowserViewController.verifyAndNotify` 信任扩展名，连 m4s 也接受，没保留 JS 的 type。`BrowserViewModel` 按 URL 去重，HLS 永远优于 MP4，再按时长排序。短广告 HLS 可压过长片 MP4。只在整页导航时清空，站内换集和旧 HEAD 回调可能混入上一集。
+* 引入 MediaObservation，包含文档代号、frame、元素 ID、换源序号、事件、src/currentSrc/source、可见面积、播放位置、时长、静音和最近用户操作。用 WeakMap 分配 ID，原生侧保留 message.frameInfo。监听 src 属性、source 子节点、loadedmetadata、playing、emptied、seeking 与节流 timeupdate。相对地址以 document.baseURI 解析。保留低频补扫，同 URL 更新证据。跨域 iframe 在各自 frame 内观测，不假设主页面可读其 DOM。
+* 新建 CandidateResolver。先排除非媒体、分片和未关联的隐藏占位元素。优先用户操作后持续推进的主元素，其次可见主元素已验证的 src，再次同框架同时段的网络线索。短时长或静音只降权。正在播片头广告且正片未准备好时显示“等待正片”并允许手选。清单与子码率按解析关系合并，不删除签名参数。没有高置信候选时显示“在网页点播放后重试”，不要自动投第一个。
+* 整页跳转、站内路由变化、同元素换源分别失效相关证据，取消探测并丢弃过期结果。已投电视的会话独立持有资源。用户浏览下一集不打断当前播放，明确点“切换”才接管。
+
+### 2　先验证电视能否直接播放
+
+`CastManager.castVideo` 调用 `VideoProxyServer.proxiedURL`。脚本总附带 pageUrl 和 UA，有任一字段就启代理，导致本可直连的源也依赖手机。代理启动最多同步等待两秒，失败可能返回原地址，缺局域网 IP 时可能返回电视无法用的回环地址。媒体响应经 data(for:) 整体缓冲，条目缺回收。Range 虽已转发，大请求依然可能迟迟没有首字节。
+
+1. 最小实验在调试配置中让选中主元素的原始 HTTPS URL 直接进 AVPlayerItem，保留现有路径作为对照。先测已知可播放的自有 HLS，再测两页。分开记录发现、清单有效、item ready、外部路由、时间推进、电视有声有画六项。仅最后一项需要实机目视确认。若基准片也失败，先排查设备、网络和路由。
+2. 改造 VideoProber。仅探测前几项，限制并发、字节、重定向和时间。校验 HTTP 成功与 #EXTM3U、有效变体或分段，按最终响应 URL 解析相对引用。MP4 校验容器和 Range 响应。HEAD 失败不直接淘汰。无 ENDLIST 的滑动清单不要把窗口总长当全片。用 AVPlayerItem 的真实状态做最终本机验证。
+3. 直连失败先区分过期、格式、权限、设备和网络。过期让原页重新生成来源并保留续播点。只有在授权允许且对照实验证明需要请求上下文时才启用代理。先异步等 listener ready、验证可达地址、分块转发和取消、会话过期清理。校验网页消息和所有重定向目标，阻止访问本机及内网敏感服务。按域隔离凭据，禁记完整 URL、Cookie 和令牌。不要把登录态交给电视。iOS [后台执行时间有限](https://developer.apple.com/documentation/uikit/extending-your-app-s-background-execution-time)，后台音频配置不能保证任意 HTTP 服务一直运行。
+4. 只有 blob 时继续找可独立访问的备选 HLS。若网站原播放器支持 AirPlay，可实验让用户在网页内触发系统选择器，按 frame 和元素 ID 转发 play/pause/currentTime，并监听网页回报。这种模式必须保留页面。纯 MSE blob 不能直接交给电视，详见 [WebKit 说明](https://webkit.org/blog/15036/how-to-use-media-source-extensions-with-airplay/)。对 DRM、禁止外放和不兼容的 DASH 明确报错，不尝试绕过。
+
+### 3　让 App 遥控真实会话
+
+* `LiquidBrowserView` 在没有候选时可能连入口都不显示，且已选 DLNA 时静默走另一条路径。常驻系统 [AirPlay 选择器](https://developer.apple.com/documentation/avfoundation/supporting-airplay-in-your-app)，明确当前目标。取消选择保持本地状态。用可见预览替代 50×50 的 HiddenPlayerView。
+* 用一个 @MainActor PlaybackSession 拥有 AVPlayer。将路由状态（本机、外部）和播放状态（准备、缓冲、播放、暂停、结束、失败）分开。现有 play() 后立即 isCasting=true 会让 CastStatusPill 误报。根据 [isExternalPlaybackActive](https://developer.apple.com/documentation/avfoundation/avplayer/isexternalplaybackactive)、item.status、timeControlStatus、时间推进更新 UI。仅在确认外部播放并开始推进后记投屏历史。路由意外断开先暂停，提示恢复或转本机。
+* 接管前读取同一元素的时间和播放状态，确认是同一正片才续播。新 item 就绪后暂停原网页元素、定位再播放，失败时提供恢复网页播放。切换会话释放旧观察者、定时器和请求。历史保存页面及集标识、时间，避免持久化短效流地址。
+* 保留 NowPlayingBar 的暂停、±15 秒和拖动。由 AVPlayer 周期观察统一驱动控制条、锁屏和系统命令。拖动期间冻结显示，松手仅发一次 seek，按 seekableTimeRanges 限制目标。完成后读回 actual time，忽略旧回调。无有效范围禁用拖动，直播按实际回看窗口处理。
+
+## 按风险拆分交付
+
+| 顺序 | 范围 | 建议验收门槛 |
+|---|---|---|
+| A · 真机试验 | 原始地址直放、可见预览、外部状态和脱敏时间线 | iPhone 与 Catalyst 分别跑基准片和两页。电视有声画，跳至 10 分钟后继续播放，取消路由不报投屏成功 |
+| B · 正片选择 | DOM 事件、候选聚合、异步验证、单卡片 | 固定回归样本覆盖首页占位、延迟赋值、广告加正片、换集、iframe、过期回调。另取 20 个可播放页面，人工核对首选至少 18 个正确，单列无源和受限页 |
+| C · 遥控和恢复 | 会话、进度、错误与生命周期 | 连续切集 10 次无双声，拖动后稳定误差目标 ≤2 秒，电视遥控暂停能回显。锁屏 30 分钟、返回前台、电视断开与重连分别记录 |
+| D · 仅针对剩余失败 | 对比网页原生外放与按需代理 | 按失败类型统计新增成功数、内存和锁屏稳定性。若直连满足目标则不投入代理重写 |
+
+这些是建议目标，尚未通过真机验收。首个 PR 建议仅做 A，并为 B 固化脱敏 DOM 测试，不同时变更路由、检测和代理三层，以便归因。
+
+## 同期实施的 DLNA 路径
+
+在视频选择面板点电视图标选择 DLNA MediaRenderer，再点视频。关闭 Relay 时电视自行取流，打开后由发送端提供局域网 HTTP 地址。后者仍沿用原代理，不能转码，也无法保证手机挂起后持续工作。切回 AirPlay 前点 Disconnect DLNA。两者共用候选列表和直连策略，各自使用对应播放器的进度。
+
+* 发现使用 IPv4 SSDP，向 MediaRenderer 和 AVTransport 发 M-SEARCH，通过[同一源端口接收应答](https://upnp.org/specs/arch/UPnP-arch-DeviceArchitecture-v1.1.pdf#page=40)。只接受 LOCATION 主机与应答 IPv4 一致的自动发现结果。使用设备描述的 UDN、URLBase、服务版本和 controlURL。未覆盖 IPv6 发现、跨主机控制地址及嵌套设备枚举。
+* iOS 自动发现依赖本地网络授权和 [Apple 组播签名权限](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)。当前工程未开启受限的 com.apple.developer.networking.multicast。开发者账号获批后需为 App ID 和签名配置启用并检查真机包。也可直接输入可信电视提供的完整设备描述 XML URL，单独 IP 不能确定端口和路径。
+* [AVTransport](https://openconnectivity.org/wp-content/uploads/2015/11/UPnP-av-AVTransport-Service.pdf) 使用 InstanceID 0，先 SetAVTransportURI 再 Play。前台轮询 GetTransportInfo、GetPositionInfo，定期询问 GetCurrentTransportActions。拖动松手发送一次 Seek(REL_TIME)，由下一次回读更新显示。电视可能支持 MP4 但拒绝 HLS 或特定编码，不能从 AirPlay 成功推断 DLNA 成功。
+* 真机验收应先用可控的 MP4，再用 HLS。记录发现、目标装载、电视实际音画、电视遥控器暂停后的 App 回显、跳至 10 分钟、停止与断开。还需覆盖不支持 Seek、断网及后台恢复。自动化测试模拟描述与 SOAP 交互，不验证实际组播和解码。
+* 本次也将直连设为默认，AirPlay 状态绑定外部播放标记，检测器补上 src 属性监听、可见主元素优先、占位与分片过滤。用相同 WKWebView 方法复测酷播首页无上报，《想你了》页面只上报主元素 HLS。完整换集关联、跨页面续播和代理重写仍是后续工作。
+
+## 2026-12-13 客厅电视实测
+
+Mac Catalyst 实测《想你了》时长 01:47:57。AirPlay 由用户确认音画、暂停、恢复、快进回退和拖动均正常。外放标记曾误报为本地，现补读音频路由，未识别时改用中性文案。实际应用中仍可能上报 1 秒占位 MP4，现已验证它在长片存在时默认折叠。
+
+DLNA 发现曾间歇失败，最终通过原 App 标识发现电视。仅收到 PLAYING 不足以判定播放成功。先停止旧测试会话并加入 DIDL-Lite 元数据后，电视成功拉取 100 秒本地 MP4，随后酷播 HLS 直连成功。用户确认电视有音画并可跳转。协议测试请求 600 秒，首次回读为 594 秒，随后继续推进。
+
+最终在 Web Caster 窗口内选 Living room TV 和酷播正片，底部黑色控制条显示 01:47:57。实际拖动后电视回报 00:15:19，点击暂停后约 00:15:26，恢复后推进至 00:15:32。应用重连现有播放的逻辑通过模拟测试，真机重新接管未确认。未验证 iPhone、锁屏或长时间稳定性。

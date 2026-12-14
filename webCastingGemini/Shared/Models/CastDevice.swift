@@ -18,6 +18,7 @@ struct CastDevice: Identifiable, Hashable, Codable {
     // DLNA Specifics
     let location: String? // Full URL to device description
     let controlURL: String? // AVTransport Control URL
+    var transportService = "urn:schemas-upnp-org:service:AVTransport:1"
     
     // UI Helper
     var state: CastState = .disconnected
