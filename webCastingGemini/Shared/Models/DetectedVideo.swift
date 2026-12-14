@@ -27,3 +27,10 @@ struct DetectedVideo: Identifiable, Hashable {
         self.metadata = metadata
     }
 }
+
+extension Array where Element == DetectedVideo {
+    var featured: Self {
+        guard contains(where: { ($0.metadata?.duration ?? 0) >= 60 }) else { return self }
+        return filter { $0.primary || ($0.metadata?.duration ?? .infinity) > 2 }
+    }
+}

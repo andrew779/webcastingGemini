@@ -16,7 +16,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
         setupBindings()
 
         // Load initial if available
-        if let vm = viewModel, let url = URL(string: vm.currentURLString) {
+        if let vm = viewModel, !vm.currentURLString.isEmpty, let url = URL(string: vm.currentURLString) {
             webView.load(URLRequest(url: url))
         }
     }
@@ -95,6 +95,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                     self.webView.pauseAllMediaPlayback(completionHandler: nil)
                 case .stop:
                     self.webView.stopLoading()
+                    self.viewModel?.isLoading = false
                 }
             }
             .store(in: &cancellables)
@@ -117,7 +118,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             case "URL":
                  viewModel.urlDidChange(self.webView.url)
             case "title":
-                viewModel.pageTitle = self.webView.title ?? "New Tab"
+                viewModel.pageTitle = self.webView.title ?? ""
             default:
                 break
             }
@@ -139,6 +140,16 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         viewModel?.didStartNavigation()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        viewModel?.isLoading = false
+        viewModel?.failure = error.localizedDescription
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
     }
 
     // MARK: - Video Detection

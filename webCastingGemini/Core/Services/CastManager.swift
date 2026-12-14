@@ -8,6 +8,13 @@ import WebKit
 class CastManager: NSObject, ObservableObject {
     static let shared = CastManager()
     
+    @Published private(set) var running = false
+    @Published private(set) var waiting = false
+    @Published private(set) var seekable = false
+    @Published private(set) var elapsed = 0.0
+    @Published private(set) var total = 0.0
+    @Published private(set) var title = ""
+    @Published private(set) var issue: String?
     @Published var externalPlayback = false
     @Published private(set) var airPlayOutput: String?
     private func refreshOutput() {
@@ -30,6 +37,7 @@ class CastManager: NSObject, ObservableObject {
         stopCasting()
         let playbackURL = CastingManager.shared.useRelay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
         self.currentVideoURL = playbackURL
+        title = video.title.isEmpty ? "正在播放" : video.title
 
         // Ensure Audio Session is set
         do {
@@ -56,6 +64,7 @@ class CastManager: NSObject, ObservableObject {
         self.player?.addObserver(self, forKeyPath: "currentItem.error", options: [.new, .initial], context: nil)
 
         self.player?.play()
+        waiting = true
         self.isCasting = true
 
         self.updateNowPlayingInfo(title: video.title.isEmpty ? "Casting Video" : video.title, url: playbackURL)
@@ -99,6 +108,12 @@ class CastManager: NSObject, ObservableObject {
     }
     
     func stopCasting() {
+        running = false
+        waiting = false
+        elapsed = 0
+        total = 0
+        seekable = false
+        issue = nil
         playbackTimer?.invalidate()
         routeObservation = nil
         externalPlayback = false
@@ -180,10 +195,16 @@ class CastManager: NSObject, ObservableObject {
         let duration = currentItem.duration.seconds
         let currentTime = player.currentTime().seconds
         
-        if !duration.isNaN {
+        running = player.rate > 0
+        waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        issue = currentItem.status == .failed ? "无法播放，请更换视频源" : nil
+        total = duration.isFinite && duration > 0 && duration < 1e9 ? duration : 0
+        elapsed = currentTime.isFinite && currentTime >= 0 && currentTime < 1e9 ? currentTime : 0
+        seekable = total > 0 && !currentItem.seekableTimeRanges.isEmpty
+        if total > 0 {
             nowPlayingInfo[MPMediaItemPropertyPlaybackDuration] = duration
         }
-        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentTime
+        nowPlayingInfo[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         nowPlayingInfo[MPNowPlayingInfoPropertyPlaybackRate] = player.rate
         
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nowPlayingInfo

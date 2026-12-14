@@ -1,0 +1,154 @@
+import SwiftUI
+import AVKit
+
+struct PlaybackDock: View {
+    @ObservedObject private var dlna = CastingManager.shared
+    @ObservedObject private var player = CastManager.shared
+    @Binding var expanded: Bool
+    let compact: Bool
+    let limited: Bool
+    @State private var preview: Double?
+    @State private var fullScreen = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var remote: Bool { dlna.isCasting }
+    private var playing: Bool { remote ? dlna.isPlaying : player.running }
+    private var busy: Bool { remote && dlna.busy }
+    private var open: Bool { expanded && !limited }
+    private var elapsed: Double { remote ? Double(dlna.position) : player.elapsed }
+    private var duration: Double { remote ? Double(dlna.duration) : player.total }
+    private var seekable: Bool { remote ? dlna.canSeek : player.seekable }
+    private var title: String { remote ? dlna.title : player.title }
+
+    private var route: String {
+        if remote { return "DLNA  ·  " + String((dlna.connectedDevice?.name ?? "电视").prefix(while: { $0 != "(" })) }
+        if let name = player.airPlayOutput { return "AirPlay  ·  \(name)" }
+        return player.externalPlayback ? "AirPlay" : "视频播放器"
+    }
+
+    private var status: String {
+        if remote {
+            if dlna.connectedDevice?.state == .connecting { return "正在连接" }
+            if dlna.connectedDevice?.state == .buffering || (playing && dlna.position == 0 && dlna.duration == 0) { return "正在加载" }
+        } else if let issue = player.issue { return issue }
+        else if player.waiting { return "缓冲中" }
+        return playing ? "播放中" : "已暂停"
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                if !remote, let av = player.player {
+                    Button { fullScreen = true } label: {
+                        HiddenPlayerView(player: av).allowsHitTesting(false)
+                            .frame(width: compact ? 64 : 96, height: compact ? 40 : 54)
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                            .overlay(Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.bold()).shadow(radius: 3))
+                    }.buttonStyle(.plain).accessibilityLabel("全屏播放")
+                } else if !compact {
+                    Image(systemName: "tv.fill").font(.title3).foregroundStyle(LiquidTheme.accent)
+                        .frame(width: 46, height: 46).panel()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.headline).lineLimit(1)
+                    HStack(spacing: 6) {
+                        Circle().fill(playing ? LiquidTheme.mint : LiquidTheme.accent).frame(width: 6, height: 6)
+                        Text(route).lineLimit(1)
+                        Text(status).lineLimit(1).layoutPriority(1)
+                    }.font(.caption).foregroundStyle(LiquidTheme.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if !open { playButton }
+                if !remote && !compact { RoutePickerView().frame(width: 44, height: 44) }
+                if !limited {
+                    IconButton(open ? "chevron.down" : "chevron.up", open ? "收起遥控器" : "展开遥控器") {
+                        expanded.toggle()
+                    }
+                }
+            }
+            if open {
+                HStack(spacing: 10) {
+                    Text(remote && !dlna.hasPosition ? "--:--" : clock(preview ?? elapsed))
+                    Slider(value: Binding(get: {
+                        min(preview ?? elapsed, max(1, duration))
+                    }, set: { preview = $0 }), in: 0...max(1, duration)) { editing in
+                        if !editing, let preview {
+                            seek(preview)
+                            self.preview = nil
+                        }
+                    }
+                    .disabled(!seekable).accessibilityLabel("播放进度")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment: seek(elapsed + 15)
+                        case .decrement: seek(elapsed - 15)
+                        @unknown default: break
+                        }
+                    }
+                    .accessibilityValue(clock(preview ?? elapsed))
+                    Text(duration > 0 ? clock(duration) : "--:--")
+                }.font(.caption.monospacedDigit()).foregroundStyle(LiquidTheme.muted)
+                HStack(spacing: compact ? 10 : 22) {
+                    IconButton("stop.fill", "停止播放") {
+                        if remote { dlna.stop() } else { player.stopCasting() }
+                    }
+                    IconButton("gobackward.15", "后退 15 秒") { seek(elapsed - 15) }.disabled(!seekable)
+                    playButton
+                    IconButton("goforward.15", "快进 15 秒") { seek(elapsed + 15) }.disabled(!seekable)
+                    if remote {
+                        IconButton("tv.slash", "停止并断开电视") { dlna.disconnect() }
+                    } else if compact {
+                        RoutePickerView().frame(width: 44, height: 44)
+                    } else {
+                        IconButton("arrow.up.left.and.arrow.down.right", "全屏播放") { fullScreen = true }
+                    }
+                }.font(.title3)
+            }
+        }
+        .padding(.horizontal, compact ? 14 : 26).padding(.vertical, open ? 12 : 7)
+        .background(LiquidTheme.surface)
+        .overlay(alignment: .top) { Divider() }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: open)
+        .onChange(of: title) { _, _ in preview = nil }
+        .fullScreenCover(isPresented: $fullScreen) {
+            if let av = player.player {
+                ZStack(alignment: .topTrailing) {
+                    Color.black.ignoresSafeArea()
+                    VideoPlayer(player: av)
+                    IconButton("xmark.circle.fill", "退出全屏") { fullScreen = false }.padding()
+                }.preferredColorScheme(.dark)
+            }
+        }
+    }
+
+    private var playButton: some View {
+        Button {
+            if remote { playing ? dlna.pause() : dlna.play() }
+            else if playing { player.player?.pause() }
+            else {
+                if duration > 0 && elapsed >= duration - 0.1 { seek(0) }
+                player.player?.play()
+            }
+            if !remote { player.updatePlaybackState() }
+        } label: {
+            Image(systemName: playing ? "pause.fill" : "play.fill")
+                .foregroundStyle(LiquidTheme.background).frame(width: 44, height: 44)
+                .background(LiquidTheme.accent, in: Circle())
+        }
+        .buttonStyle(.plain).disabled(busy)
+        .accessibilityLabel(playing ? "暂停" : "播放")
+    }
+
+    private func clock(_ value: Double) -> String {
+        let seconds = Int(value)
+        let formatted = DLNACommand.clock(seconds)
+        return seconds < 3600 ? String(formatted.dropFirst(3)) : formatted
+    }
+
+    private func seek(_ target: Double) {
+        let time = min(duration, max(0, target))
+        if remote { dlna.seek(Int(time)) }
+        else { player.player?.seek(to: CMTime(seconds: time, preferredTimescale: 600)) }
+    }
+}

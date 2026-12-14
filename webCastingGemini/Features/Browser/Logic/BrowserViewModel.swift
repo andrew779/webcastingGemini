@@ -29,18 +29,30 @@ class BrowserViewModel: ObservableObject {
     
     // MARK: - Intents
     
-    func loadURL(_ string: String) {
-        // Basic normalization
-        var urlString = string
-        if !urlString.lowercased().hasPrefix("http") {
-             urlString = "https://\(urlString)"
+    @Published var failure: String?
+
+    static func address(for input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let lower = text.lowercased()
+        let explicit = lower.hasPrefix("http://") || lower.hasPrefix("https://")
+        if !explicit && (text.contains("://") || lower.hasPrefix("javascript:") || lower.hasPrefix("data:")) { return nil }
+        if explicit || (!text.contains(where: { $0.isWhitespace }) && (text.contains(".") || lower.hasPrefix("localhost"))) {
+            guard let url = URL(string: explicit ? text : "https://" + text), url.host?.isEmpty == false else { return nil }
+            return url
         }
-        
-        if let url = URL(string: urlString) {
-            actionSubject.send(.load(url))
-        }
+        var search = URLComponents(string: "https://www.google.com/search")
+        search?.queryItems = [URLQueryItem(name: "q", value: text)]
+        let encoded = search?.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        search?.percentEncodedQuery = encoded
+        return search?.url
     }
-    
+
+    func loadURL(_ string: String) {
+        guard let url = Self.address(for: string) else { return }
+        actionSubject.send(.load(url))
+    }
+
     func goBack() { actionSubject.send(.goBack) }
     func goForward() { actionSubject.send(.goForward) }
     func reload() { actionSubject.send(.reload) }
@@ -59,6 +71,7 @@ class BrowserViewModel: ObservableObject {
     private(set) var generation = UUID()
 
     func didStartNavigation() {
+        failure = nil
         generation = UUID()
         isLoading = true
         // Clear detected videos from previous session/page

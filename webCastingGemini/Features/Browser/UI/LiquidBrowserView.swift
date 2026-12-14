@@ -1,182 +1,243 @@
-import Combine
 import SwiftUI
-import WebKit
-import AVKit
+import Combine
 
 struct LiquidBrowserView: View {
+    enum Panel: String, Identifiable {
+        case cast, library
+        var id: String { rawValue }
+    }
+
+    @StateObject private var browser = BrowserViewModel()
     @ObservedObject private var dlna = CastingManager.shared
-    @StateObject private var viewModel = BrowserViewModel()
-    @StateObject private var castManager = CastManager.shared
-    @State private var urlInput: String = ""
-    @State private var isVideoSheetPresented: Bool = false
-    @State private var isBookmarksSheetPresented: Bool = false
-    
+    @ObservedObject private var player = CastManager.shared
+    @ObservedObject private var history = HistoryManager.shared
+    @ObservedObject private var bookmarks = BookmarkManager.shared
+    @State private var home = true
+    @State private var draft = ""
+    @State private var panel: Panel?
+    @State private var expanded = true
+    @State private var showHistory = false
+    @State private var invalidAddress = false
+    @FocusState private var editing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var playing: Bool { dlna.isCasting || player.isCasting }
+    private var page: URL? { home ? nil : URL(string: browser.currentURLString) }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            // Background
-            LiquidTheme.Colors.backgroundGradient
-                .ignoresSafeArea()
-            
-            // 1. Web Content Layer
-            BrowserView(viewModel: viewModel)
-                .background(.clear) // Ensure webview is transparent-ish if needed or just sits on top
-                .ignoresSafeArea()
-            
-            // 0. "Hidden" Video Player (Foreground Layer)
-            // MUST be on TOP of the WebView to be considered "visible" by the Mac window server.
-            // We use 1x1 pixel and low opacity to make it practically invisible to the user.
-            if let player = castManager.player {
-                HiddenPlayerView(player: player)
-                    .frame(width: 50, height: 50) 
-                    .opacity(1.0)
-                    .allowsHitTesting(false) // Pass-through touches to WebView
-            }
-            
-            // 2. Navigation Layer (Floating Capsule)
-            VStack {
-                // Optional: Progress Bar at top
-                if viewModel.isLoading {
-                    ProgressView(value: viewModel.estimatedProgress)
-                        .progressViewStyle(.linear)
-                        .tint(.blue)
-                        .frame(height: 2)
-                }
-                
-                Spacer()
-                    .allowsHitTesting(false) // Critical: Let touches pass through the empty space
-                
-                // Now Playing Controls
-                if dlna.isCasting {
-                    DLNAControlBar()
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .padding(.bottom, 8)
-                } else if castManager.isCasting {
-                    NowPlayingBar(castManager: castManager)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .padding(.bottom, 8)
-                }
-                
-                // Floating Cast Pill
-                Group {
-                    CastStatusPill {
-                        isVideoSheetPresented = true
+        GeometryReader { geo in
+            let wide = geo.size.width >= 960
+            let compact = geo.size.width < 650
+            let smallHeight = geo.size.height < 470
+            VStack(spacing: 0) {
+                header(compact: compact)
+                Divider()
+                HStack(spacing: 0) {
+                    ZStack {
+                        BrowserView(viewModel: browser)
+                            .opacity(home ? 0 : 1).allowsHitTesting(!home).accessibilityHidden(home)
+                        if home { startPage(compact: compact) }
+                        if !home, let error = browser.failure {
+                            ContentUnavailableView {
+                                Label("页面无法打开", systemImage: "wifi.exclamationmark")
+                            } description: { Text(error) } actions: {
+                                Button("重试") { open(draft) }.buttonStyle(.borderedProminent)
+                            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(LiquidTheme.background)
+                        }
                     }
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .padding(.bottom, -10) // Hug the bar
-                }
-                
-                FloatingCapsule(
-                    urlText: $urlInput,
-                    isVideoDetected: .constant(!viewModel.detectedVideos.isEmpty),
-                    canGoBack: viewModel.canGoBack,
-                    canGoForward: viewModel.canGoForward,
-                    onEditingChanged: { isEditing in isUserTyping = isEditing },
-                    onBack: { viewModel.goBack() },
-                    onForward: { viewModel.goForward() },
-                    onReload: { viewModel.reload() },
-                    onBookmarks: { isBookmarksSheetPresented = true },
-                    onCast: { /* No-op, moved to Pill */ }
-                )
-                // Sync URL Input with WebView events
-                .onChange(of: viewModel.currentURLString) { _, newValue in
-                    if !isUserTyping { urlInput = newValue }
-                }
-                .onSubmit {
-                    viewModel.loadURL(urlInput)
-                }
-            }
-            .ignoresSafeArea(.keyboard)
-            .onChange(of: dlna.isCasting) { _, active in
-                if active { isVideoSheetPresented = false }
-            }
-            .onChange(of: dlna.isPlaying) { _, playing in
-                if playing { viewModel.actionSubject.send(.pausePageMedia) }
-            }
-            .onChange(of: castManager.externalPlayback) { _, external in
-                if external { viewModel.actionSubject.send(.pausePageMedia) }
-            }
-            .alert("DLNA", isPresented: Binding(get: { dlna.error != nil }, set: { if !$0 { dlna.error = nil } })) {
-                Button("OK") { dlna.error = nil }
-            } message: { Text(dlna.error ?? "") }
-            
-            // 3. Sheet Layer
-            if isVideoSheetPresented {
-                // Catch interactions outside sheet
-                Color.black.opacity(0.3)
-                    .ignoresSafeArea()
-                    .onTapGesture { isVideoSheetPresented = false }
-                    .transition(.opacity)
-                
-                VideoDetectionSheet(
-                    videos: viewModel.detectedVideos,
-                    onCast: { video in
-                        // Use the explicitly selected renderer, otherwise AVPlayer.
-                        if dlna.connectedDevice != nil {
-                            dlna.cast(video, relay: dlna.useRelay)
-                        } else {
-                            CastManager.shared.castVideo(video)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .top) {
+                        if browser.isLoading && !home {
+                            ProgressView(value: browser.estimatedProgress).progressViewStyle(.linear)
                         }
-                        
-                        // Save to History (Watch History)
-                        if let pageURL = URL(string: viewModel.currentURLString) {
-                            HistoryManager.shared.addToHistory(title: viewModel.pageTitle, url: pageURL)
-                        }
-                        
-                        isVideoSheetPresented = false
-                    },
-                    onCancel: { isVideoSheetPresented = false }
-                )
-                .transition(.move(edge: .bottom))
-                .zIndex(2)
+                    }
+                    if wide, let panel {
+                        Divider()
+                        panelView(panel).frame(width: min(400, geo.size.width * 0.35))
+                            .transition(.move(edge: .trailing))
+                    }
+                }
+                if playing {
+                    PlaybackDock(expanded: $expanded, compact: compact, limited: smallHeight && editing)
+                }
+                if compact && !home && !editing {
+                    Divider()
+                    HStack {
+                        navigation
+                        Spacer()
+                        libraryButton
+                        Spacer()
+                        castButton(compact: false)
+                    }.padding(.horizontal, 12).padding(.vertical, 3).background(LiquidTheme.surface)
+                }
             }
-            
-            // 4. Bookmarks Sheet layer
-            if isBookmarksSheetPresented {
-               Color.black.opacity(0.3)
-                   .ignoresSafeArea()
-                   .onTapGesture { isBookmarksSheetPresented = false }
-                   .transition(.opacity)
-                
-                LibrarySheet(
-                    currentTitle: viewModel.pageTitle.isEmpty ? "Current Page" : viewModel.pageTitle,
-                    currentURL: URL(string: viewModel.currentURLString),
-                    onSelect: { url in
-                        viewModel.loadURL(url.absoluteString)
-                        isBookmarksSheetPresented = false
-                    },
-                    onClose: { isBookmarksSheetPresented = false }
-                )
-                .transition(.move(edge: .bottom))
-                .zIndex(3)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: panel)
+            .sheet(item: Binding(get: { wide ? nil : panel }, set: { if !wide { panel = $0 } })) { target in
+                panelView(target)
+                    .presentationDetents([.large]).presentationDragIndicator(.visible)
+                    .preferredColorScheme(.dark)
             }
         }
-        .animation(.spring(), value: isVideoSheetPresented)
-        .animation(.spring(), value: isBookmarksSheetPresented)
-        .animation(.default, value: viewModel.isLoading)
-        .onAppear {
-            urlInput = viewModel.currentURLString
+        .background(LiquidTheme.background.ignoresSafeArea())
+        .preferredColorScheme(.dark).tint(LiquidTheme.accent)
+        .onChange(of: browser.currentURLString) { _, value in
+            if !editing && !home { draft = value }
         }
-        .background(keyboardShortcuts)
-    }
-    
-    
-    
-    // Helper to prevent overwriting user typing
-    @State private var isUserTyping: Bool = false
-    
-    var keyboardShortcuts: some View {
-        Group {
-            Button(action: { viewModel.reload() }) { EmptyView() }
-                .keyboardShortcut("r", modifiers: .command)
-            Button(action: { viewModel.goBack() }) { EmptyView() }
-                .keyboardShortcut("[", modifiers: .command)
-            Button(action: { viewModel.goForward() }) { EmptyView() }
-                .keyboardShortcut("]", modifiers: .command)
+        .onChange(of: editing) { _, focused in
+            if !focused && !home && !browser.isLoading && browser.failure == nil && !browser.currentURLString.isEmpty {
+                draft = browser.currentURLString
+            }
+        }
+        .onChange(of: dlna.isCasting) { _, active in
+            if active { panel = nil; expanded = true }
+        }
+        .onChange(of: dlna.isPlaying) { _, active in
+            if active { browser.actionSubject.send(.pausePageMedia) }
+        }
+        .onChange(of: player.isCasting) { _, active in
+            if active { browser.actionSubject.send(.pausePageMedia) }
+        }
+        .alert("电视连接", isPresented: Binding(get: { dlna.error != nil }, set: { if !$0 { dlna.error = nil } })) {
+            Button("知道了") { dlna.error = nil }
+        } message: { Text(dlna.error ?? "") }
+        .alert("请输入有效的网址或关键词", isPresented: $invalidAddress) { Button("好") {} }
+        .background {
+            Group {
+                Button("") { editing = true }.keyboardShortcut("l")
+                Button("") { if !home { browser.reload() } }.keyboardShortcut("r")
+                Button("") { if !home { browser.goBack() } }.keyboardShortcut("[")
+                Button("") { if !home { browser.goForward() } }.keyboardShortcut("]")
+            }.frame(width: 0, height: 0).clipped().accessibilityHidden(true)
         }
     }
-}
 
-#Preview {
-    LiquidBrowserView()
+    private func header(compact: Bool) -> some View {
+        HStack(spacing: compact ? 4 : 10) {
+            if home {
+                Image(systemName: "play.tv.fill").font(.title2).foregroundStyle(LiquidTheme.accent).accessibilityHidden(true)
+                Text("Web Caster").font(.system(.title3, design: .rounded, weight: .bold)).lineLimit(1)
+                Spacer()
+                if !browser.currentURLString.isEmpty {
+                    IconButton("safari", "返回网页") { home = false; draft = browser.currentURLString }
+                }
+            } else {
+                if !compact { navigation }
+                AddressBar(browser: browser, draft: $draft, focused: $editing, home: false, open: open)
+                if compact && editing {
+                    Button("取消") { editing = false }.buttonStyle(.plain)
+                }
+            }
+            if home || !compact {
+                libraryButton
+                castButton(compact: compact)
+            }
+        }
+        .padding(.horizontal, compact ? 12 : 20).padding(.vertical, compact ? 5 : 9)
+        .background(LiquidTheme.background)
+    }
+
+    private var navigation: some View {
+        HStack(spacing: 0) {
+            IconButton("chevron.left", "后退") { browser.goBack() }.disabled(!browser.canGoBack)
+            IconButton("chevron.right", "前进") { browser.goForward() }.disabled(!browser.canGoForward)
+            IconButton("house", "首页") { browser.actionSubject.send(.pausePageMedia); editing = false; home = true; draft = ""; panel = nil }
+        }
+    }
+
+    private var libraryButton: some View {
+        IconButton("book", "书签与历史") { showHistory = false; toggle(.library) }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
+    }
+
+    private func castButton(compact: Bool) -> some View {
+        CastStatusPill(count: browser.detectedVideos.featured.count, compact: compact) { toggle(.cast) }
+    }
+
+    private func toggle(_ value: Panel) {
+        editing = false
+        panel = panel == value ? nil : value
+    }
+
+    private func open(_ text: String) {
+        guard let url = BrowserViewModel.address(for: text) else { invalidAddress = true; return }
+        editing = false
+        home = false
+        panel = nil
+        draft = url.absoluteString
+        browser.failure = nil
+        browser.isLoading = true
+        browser.loadURL(draft)
+    }
+
+    @ViewBuilder private func panelView(_ value: Panel) -> some View {
+        Group {
+            switch value {
+            case .cast:
+                VideoDetectionSheet(videos: browser.detectedVideos, onCast: cast, onCancel: { panel = nil })
+            case .library:
+                LibrarySheet(currentTitle: browser.pageTitle, currentURL: page, historySelected: $showHistory,
+                             onSelect: { open($0.absoluteString) }, onClose: { panel = nil })
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).background(LiquidTheme.surface)
+    }
+
+    private func cast(_ video: DetectedVideo) {
+        guard !dlna.busy else { return }
+        if dlna.connectedDevice != nil { dlna.cast(video, relay: dlna.useRelay) }
+        else { player.castVideo(video) }
+        if let url = page ?? URL(string: browser.currentURLString), url.host != nil {
+            history.addToHistory(title: video.title, url: url)
+        }
+        expanded = true
+        panel = nil
+    }
+
+    private func startPage(compact: Bool) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                Image(systemName: "play.tv.fill")
+                    .font(.system(size: compact ? 50 : 65, weight: .medium))
+                    .foregroundStyle(LinearGradient(colors: [.white, LiquidTheme.accent], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .shadow(color: .purple.opacity(0.5), radius: 26).accessibilityHidden(true)
+                Text("今天看什么？").font(.system(size: compact ? 30 : 38, weight: .bold)).padding(.top, 16)
+                Text("打开视频网站，选好影片后点「投屏」")
+                    .font(.subheadline).foregroundStyle(LiquidTheme.muted).padding(.top, 8)
+                AddressBar(browser: browser, draft: $draft, focused: $editing, home: true, open: open)
+                    .padding(.top, 26)
+                HStack(spacing: 12) {
+                    shortcut("酷播", icon: "play.fill", color: LiquidTheme.mint) { open("https://www.kubb.tv") }
+                    ForEach(bookmarks.bookmarks.prefix(compact ? 1 : 3)) { item in
+                        shortcut(item.title, icon: "bookmark.fill", color: LiquidTheme.accent) { open(item.url.absoluteString) }
+                    }
+                    IconButton("ellipsis", "全部书签") { showHistory = false; panel = .library }
+                        .background(LiquidTheme.raised, in: Circle())
+                }.padding(.top, 20)
+                if !history.history.isEmpty {
+                    HStack {
+                        Text("最近播放").font(.headline)
+                        Spacer()
+                        Button("全部历史") { showHistory = true; panel = .library }.font(.subheadline)
+                    }.padding(.top, compact ? 36 : 52).padding(.bottom, 8)
+                    ForEach(history.history.prefix(4)) { item in
+                        SiteRow(title: item.title, url: item.url) { open(item.url.absoluteString) }
+                        Divider()
+                    }
+                }
+            }
+            .frame(maxWidth: 620).padding(.horizontal, 24)
+            .padding(.top, compact ? 50 : 85).padding(.bottom, 36)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .background(RadialGradient(colors: [Color(red: 0.22, green: 0.16, blue: 0.43), LiquidTheme.background],
+                                   center: UnitPoint(x: 0.5, y: 0.14), startRadius: 0, endRadius: compact ? 310 : 490))
+    }
+
+    private func shortcut(_ title: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon).font(.subheadline.weight(.medium)).lineLimit(1)
+                .foregroundStyle(.white, color).padding(.horizontal, 16).frame(minHeight: 44)
+                .panel(corner: 24)
+        }.buttonStyle(.plain)
+    }
 }

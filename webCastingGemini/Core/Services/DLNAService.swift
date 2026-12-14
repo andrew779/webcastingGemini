@@ -7,9 +7,9 @@ enum DLNAError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: "Invalid TV response or missing AVTransport service."
-        case .unavailable: "TV discovery unavailable. Check local network access or enter the device description URL."
-        case .fault(let code): "TV rejected the command (UPnP \(code))."
+        case .invalidResponse: "电视没有返回有效的播放服务，请检查设备地址。"
+        case .unavailable: "无法搜索电视，请检查本地网络权限。"
+        case .fault(let code): "电视未接受操作（UPnP \(code)）。"
         }
     }
 }

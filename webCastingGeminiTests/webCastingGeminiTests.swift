@@ -117,3 +117,29 @@ struct CastingTests {
         } catch DLNAError.fault(let code) { #expect(code == "710") }
     }
 }
+
+@MainActor
+struct BrowserPresentationTests {
+    @Test func addressAndSearch() throws {
+        #expect(BrowserViewModel.address(for: " kubb.tv/play/abc ")?.absoluteString == "https://kubb.tv/play/abc")
+        #expect(BrowserViewModel.address(for: "http://10.0.0.1:8080/")?.scheme == "http")
+        #expect(BrowserViewModel.address(for: "   ") == nil)
+        #expect(BrowserViewModel.address(for: "file:///tmp/video") == nil)
+        #expect(BrowserViewModel.address(for: "javascript:alert(1)") == nil)
+        let url = try #require(BrowserViewModel.address(for: "电影 A+B & 预告"))
+        #expect(url.host == "www.google.com")
+        #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "电影 A+B & 预告")
+    }
+
+    @Test func featuredVideosPreserveShortAndUnknownSources() {
+        var clip = DetectedVideo(title: "Clip", url: URL(string: "https://example.org/clip.mp4")!, quality: "MP4", isPreferred: false)
+        var movie = DetectedVideo(title: "Movie", url: URL(string: "https://example.org/movie.m3u8")!, quality: "HLS", isPreferred: true)
+        clip.metadata = VideoMetadata(duration: 1)
+        #expect([clip].featured == [clip])
+        #expect([movie, clip].featured.count == 2)
+        movie.metadata = VideoMetadata(duration: 6477)
+        #expect([movie, clip].featured == [movie])
+        clip.primary = true
+        #expect([movie, clip].featured.count == 2)
+    }
+}

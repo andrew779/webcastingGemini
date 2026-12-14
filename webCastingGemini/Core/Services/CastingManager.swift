@@ -50,7 +50,7 @@ final class CastingManager: ObservableObject {
             case "TRANSITIONING": connectedDevice?.state = .buffering
             default: return
             }
-            title = "Now playing on TV"
+            title = "电视正在播放"
             watch(device, token: token)
         }
     }
@@ -81,7 +81,7 @@ final class CastingManager: ObservableObject {
         guard connectedDevice != nil, !busy else { return }
         let url = relay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
         if relay && (url == video.url || url.host == "127.0.0.1") {
-            error = "No reachable relay. Check Wi-Fi or turn off relay."
+            error = "无法启动中转，请检查 Wi-Fi 或关闭中转。"
             return
         }
         let replacing = isCasting
@@ -154,7 +154,7 @@ final class CastingManager: ObservableObject {
                     case "PAUSED_PLAYBACK": connectedDevice?.state = .paused
                     case "STOPPED","NO_MEDIA_PRESENT":
                         if connectedDevice?.state != .buffering || attempts >= 3 {
-                            if connectedDevice?.state == .buffering { error = "TV could not start this video." }
+                            if connectedDevice?.state == .buffering { error = "电视无法播放此视频，请更换视频源。" }
                             reset()
                             return
                         }
@@ -178,7 +178,7 @@ final class CastingManager: ObservableObject {
                     guard revision == token else { return }
                     failures += 1
                     if failures >= 3 {
-                        self.error = "Lost contact with the TV. Playback may continue."
+                        self.error = "与电视失去连接，电视可能仍在播放。"
                         reset()
                         return
                     }

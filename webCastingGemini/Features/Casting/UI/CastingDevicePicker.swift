@@ -1,109 +1,92 @@
 import SwiftUI
 
 struct CastingDevicePicker: View {
-    @ObservedObject var manager = CastingManager.shared
-    @Environment(\.presentationMode) var presentationMode
-    
+    @ObservedObject private var manager = CastingManager.shared
+    @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var manualError: String?
     @State private var loading = false
+    @State private var advanced = false
+    @State private var delayed = false
+    @State private var task: Task<Void, Never>?
+
     var body: some View {
-        NavigationView {
-            List {
-                Section("DLNA") {
-                    if manager.connectedDevice != nil {
-                        Button("Disconnect and use AirPlay / local player") {
-                            manager.disconnect()
-                            presentationMode.wrappedValue.dismiss()
-                        }
-                    }
-                    if let error = manager.discoveryError { Text(error).font(.caption) }
-                    if !manager.isCasting {
-                        TextField("http://TV-IP:port/description.xml", text: $address)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Button("Connect via device description URL") {
-                            guard let url = URL(string: address) else { return }
-                            loading = true
-                            Task {
-                                defer { loading = false }
-                                do {
-                                    let device = try await DLNAService.shared.describe(url)
-                                    guard presentationMode.wrappedValue.isPresented else { return }
-                                    manager.connect(to: device)
-                                    presentationMode.wrappedValue.dismiss()
-                                } catch { manualError = error.localizedDescription }
+        VStack(spacing: 0) {
+            PanelHeading(title: "选择 DLNA 电视") { dismiss() }.padding(18)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("请确保电视已开机，并与本机连接到同一局域网。")
+                        .font(.subheadline).foregroundStyle(LiquidTheme.muted)
+                    if manager.discoveredDevices.isEmpty {
+                        VStack(spacing: 12) {
+                            if delayed || manager.discoveryError != nil {
+                                Image(systemName: "tv.slash").font(.largeTitle)
+                                Text(manager.discoveryError == nil ? "暂未发现电视" : "暂时无法搜索电视").font(.headline)
+                                Text("检查本地网络权限和电视的 DLNA 设置，或使用设备描述地址连接。")
+                                    .font(.footnote).foregroundStyle(LiquidTheme.muted).multilineTextAlignment(.center)
+                                Button("重新搜索") {
+                                    manager.stopScanning()
+                                    delayed = false
+                                    manager.startScanning()
+                                }.buttonStyle(.bordered)
+                            } else {
+                                ProgressView()
+                                Text("正在查找电视…")
                             }
-                        }.disabled(address.isEmpty || loading)
-                        if let manualError { Text(manualError).font(.caption) }
+                        }.padding(26).frame(maxWidth: .infinity).panel()
                     }
-                }
-                if manager.discoveredDevices.isEmpty {
-                    VStack(alignment: .center, spacing: 12) {
-                        ProgressView()
-                            .scaleEffect(1.2)
-                        Text("Searching for TVs...")
-                            .foregroundColor(.secondary)
+                    ForEach(manager.discoveredDevices) { device in
+                        Button { manager.connect(to: device); dismiss() } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "tv").font(.title2).foregroundStyle(LiquidTheme.accent)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(String(device.name.prefix(while: { $0 != "(" }))).font(.headline)
+                                    Text(device.host).font(.caption).foregroundStyle(LiquidTheme.muted)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").foregroundStyle(LiquidTheme.muted)
+                            }.padding(16).panel()
+                        }.buttonStyle(.plain).disabled(loading || manager.isCasting)
                     }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .listRowBackground(Color.clear)
-                    .padding(.vertical, 20)
-                }
-                
-                ForEach(manager.discoveredDevices) { device in
-                    Button(action: {
-                        manager.connect(to: device)
-                        presentationMode.wrappedValue.dismiss()
-                    }) {
-                        HStack {
-                            Image(systemName: getIconName(for: device))
-                                .font(.title3)
-                                .foregroundColor(.blue)
-                                .frame(width: 30)
-                            
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(device.name)
-                                    .font(.headline)
-                                Text(device.modelName)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            
-                            Spacer()
-                            
-                            if manager.connectedDevice?.id == device.id {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.blue)
-                            }
-                        }
-                        .padding(.vertical, 4)
+                    DisclosureGroup("手动连接", isExpanded: $advanced) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("输入电视提供的完整设备描述 URL").font(.footnote).foregroundStyle(LiquidTheme.muted)
+                            TextField("http://TV-IP:port/description.xml", text: $address)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .textFieldStyle(.plain).padding(12).panel()
+                            if let manualError { Text(manualError).font(.footnote).foregroundStyle(.orange) }
+                            Button(loading ? "正在连接…" : "连接电视", action: connect)
+                                .buttonStyle(.bordered).disabled(loading || address.isEmpty)
+                        }.padding(.top, 12)
                     }
-                    .disabled(manager.isCasting || loading)
-                    .foregroundColor(.primary)
-                }
-                .listRowBackground(Color.clear)
-                .listRowSeparatorTint(.white.opacity(0.3))
+                }.padding(.horizontal, 20)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(LiquidTheme.Colors.backgroundGradient.ignoresSafeArea())
-            .navigationTitle("Cast to Device")
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(trailing: Button("Done") {
-                manager.stopScanning()
-                presentationMode.wrappedValue.dismiss()
-            })
-            .onDisappear { manager.stopScanning() }
-            .onAppear {
-                manager.startScanning()
-            }
+        }.background(LiquidTheme.surface).tint(LiquidTheme.accent)
+        .onAppear { manager.startScanning() }
+        .task(id: delayed) {
+            guard !delayed else { return }
+            try? await Task.sleep(for: .seconds(7))
+            if !Task.isCancelled { delayed = true }
         }
+        .onDisappear { task?.cancel(); manager.stopScanning() }
     }
-    
-    func getIconName(for device: CastDevice) -> String {
-        switch device.type {
-        case .chromecast: return "tv.circle.fill" // system image for TV
-        case .dlna: return "tv"
-        case .airplay: return "airplayvideo"
+
+    private func connect() {
+        guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              ["http", "https"].contains(url.scheme), url.host != nil else {
+            manualError = "请输入以 http:// 或 https:// 开头的完整地址。"
+            return
+        }
+        loading = true
+        manualError = nil
+        task = Task {
+            defer { loading = false }
+            do {
+                let device = try await DLNAService.shared.describe(url)
+                guard !Task.isCancelled else { return }
+                manager.connect(to: device)
+                dismiss()
+            } catch { manualError = error.localizedDescription }
         }
     }
 }
