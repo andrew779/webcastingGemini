@@ -19,15 +19,15 @@ struct LibrarySheet: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            PanelHeading(title: "资料库", close: onClose)
-            Picker("资料库", selection: $historySelected) {
-                Text("书签").tag(false)
-                Text("播放历史").tag(true)
+            PanelHeading(title: String(localized: "Library"), close: onClose)
+            Picker(String(localized: "Library"), selection: $historySelected) {
+                Text(String(localized: "Bookmarks")).tag(false)
+                Text(String(localized: "History")).tag(true)
             }.pickerStyle(.segmented)
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(LiquidTheme.muted)
-                TextField("搜索片名或网站", text: $query).textFieldStyle(.plain)
-                if !query.isEmpty { IconButton("xmark.circle.fill", "清除搜索") { query = "" } }
+                TextField(String(localized: "Search titles or sites"), text: $query).textFieldStyle(.plain)
+                if !query.isEmpty { IconButton("xmark.circle.fill", String(localized: "Clear search")) { query = "" } }
             }.padding(.horizontal, 12).frame(minHeight: 44).panel()
             if !historySelected, let url = currentURL {
                 let saved = bookmarks.bookmarks.contains { $0.url == url }
@@ -35,7 +35,7 @@ struct LibrarySheet: View {
                     title = currentTitle.isEmpty ? url.host ?? "" : currentTitle
                     adding = true
                 } label: {
-                    Label(saved ? "已收藏此页" : "收藏当前页面", systemImage: saved ? "checkmark" : "bookmark")
+                    Label(saved ? String(localized: "Page bookmarked") : String(localized: "Bookmark this page"), systemImage: saved ? "checkmark" : "bookmark")
                         .frame(maxWidth: .infinity, minHeight: 36)
                 }.buttonStyle(.bordered).disabled(saved)
             }
@@ -44,7 +44,7 @@ struct LibrarySheet: View {
                 : bookmarks.bookmarks
             let results = entries.filter { match($0.title, $0.url) }
             if results.isEmpty {
-                ContentUnavailableView(query.isEmpty ? (historySelected ? "暂无播放记录" : "还没有书签") : "未找到匹配项",
+                ContentUnavailableView(query.isEmpty ? (historySelected ? String(localized: "No playback history") : String(localized: "No bookmarks yet")) : String(localized: "No matches"),
                                        systemImage: historySelected ? "clock" : "bookmark")
             } else {
                 ScrollView {
@@ -55,7 +55,7 @@ struct LibrarySheet: View {
                                     onSelect(item.url)
                                 }
                                 Menu {
-                                    Button("移除", role: .destructive) {
+                                    Button(String(localized: "Remove"), role: .destructive) {
                                         if historySelected, let i = history.history.firstIndex(where: { $0.id == item.id }) {
                                             history.removeHistory(at: IndexSet(integer: i))
                                         } else if let i = bookmarks.bookmarks.firstIndex(where: { $0.id == item.id }) {
@@ -63,7 +63,7 @@ struct LibrarySheet: View {
                                         }
                                     }
                                 } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-                                .accessibilityLabel("更多操作")
+                                .accessibilityLabel(String(localized: "More actions"))
                             }
                             Divider()
                         }
@@ -71,19 +71,19 @@ struct LibrarySheet: View {
                 }
             }
             if historySelected && !history.history.isEmpty {
-                Button("清空播放历史", role: .destructive) { clear = true }
-                    .confirmationDialog("清空全部播放历史？", isPresented: $clear, titleVisibility: .visible) {
-                        Button("清空", role: .destructive) { history.clearHistory() }
-                        Button("取消", role: .cancel) {}
+                Button(String(localized: "Clear playback history"), role: .destructive) { clear = true }
+                    .confirmationDialog(String(localized: "Clear all playback history?"), isPresented: $clear, titleVisibility: .visible) {
+                        Button(String(localized: "Clear"), role: .destructive) { history.clearHistory() }
+                        Button(String(localized: "Cancel"), role: .cancel) {}
                     }
             }
         }.padding(18)
-        .alert("添加书签", isPresented: $adding) {
-            TextField("名称", text: $title)
-            Button("保存") {
+        .alert(String(localized: "Add bookmark"), isPresented: $adding) {
+            TextField(String(localized: "Name"), text: $title)
+            Button(String(localized: "Save")) {
                 if let currentURL { bookmarks.addBookmark(title: title, url: currentURL) }
             }.disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            Button("取消", role: .cancel) {}
+            Button(String(localized: "Cancel"), role: .cancel) {}
         }
     }
 }

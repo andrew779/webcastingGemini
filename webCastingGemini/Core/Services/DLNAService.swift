@@ -7,9 +7,9 @@ enum DLNAError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidResponse: "电视没有返回有效的播放服务，请检查设备地址。"
-        case .unavailable: "无法搜索电视，请检查本地网络权限。"
-        case .fault(let code): "电视未接受操作（UPnP \(code)）。"
+        case .invalidResponse: String(localized: "No playback service found. Check the TV address.")
+        case .unavailable: String(localized: "Can’t search for TVs. Check Local Network access.")
+        case .fault(let code): String(localized: "The TV rejected this action (UPnP \(code)).")
         }
     }
 }

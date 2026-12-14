@@ -8,12 +8,22 @@ struct AddressBar: View {
     let home: Bool
     let open: (String) -> Void
 
+    // Only the bundled sample shortcut gets a display title. Editing reveals its URL.
+    private var address: Binding<String> {
+        Binding(get: {
+            if !home && !focused.wrappedValue && AppPages.isSample(draft) {
+                return String(localized: "Sample video")
+            }
+            return draft
+        }, set: { draft = $0 })
+    }
+
     var body: some View {
         HStack(spacing: 4) {
             Image(systemName: home ? "magnifyingglass" : "globe")
                 .foregroundStyle(home ? LiquidTheme.accent : LiquidTheme.muted)
                 .padding(.leading, home ? 17 : 9).padding(.trailing, 5)
-            TextField("输入网址或搜索视频", text: $draft, prompt: Text("输入网址或搜索视频").foregroundColor(LiquidTheme.muted))
+            TextField(String(localized: "Enter a URL or search for videos"), text: address, prompt: Text(String(localized: "Enter a URL or search for videos")).foregroundColor(LiquidTheme.muted))
                 .textFieldStyle(.plain).focused(focused)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                 .submitLabel(.go).onSubmit { open(draft) }
@@ -24,16 +34,16 @@ struct AddressBar: View {
                 }
             if home || focused.wrappedValue {
                 if !draft.isEmpty && focused.wrappedValue {
-                    IconButton("xmark.circle.fill", "清空输入") { draft = "" }
+                    IconButton("xmark.circle.fill", String(localized: "Clear text")) { draft = "" }
                         .foregroundStyle(LiquidTheme.muted)
                 }
                 Button { open(draft) } label: {
                     Image(systemName: "arrow.right").font(.body.bold())
                         .frame(width: home ? 40 : 32, height: home ? 40 : 32)
                         .background(LiquidTheme.purple, in: Circle()).frame(width: 44, height: 44)
-                }.buttonStyle(.plain).accessibilityLabel("前往").padding(.trailing, home ? 6 : 1)
+                }.buttonStyle(.plain).accessibilityLabel(String(localized: "Go")).padding(.trailing, home ? 6 : 1)
             } else {
-                IconButton(browser.isLoading ? "xmark" : "arrow.clockwise", browser.isLoading ? "停止加载" : "重新加载") {
+                IconButton(browser.isLoading ? "xmark" : "arrow.clockwise", browser.isLoading ? String(localized: "Stop loading") : String(localized: "Reload")) {
                     if browser.isLoading { browser.actionSubject.send(.stop) } else { browser.reload() }
                 }
             }

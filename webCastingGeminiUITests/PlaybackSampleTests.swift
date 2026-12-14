@@ -4,6 +4,7 @@ final class PlaybackSampleTests: XCTestCase {
     @MainActor
     func testSamplePlayback() throws {
         let app = XCUIApplication()
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
         app.launch()
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -11,22 +12,22 @@ final class PlaybackSampleTests: XCTestCase {
             shot.lifetime = .keepAlways
             add(shot)
         }
-        let sample = app.buttons["示例视频"]
+        let sample = app.buttons["Sample video"]
         XCTAssertTrue(sample.waitForExistence(timeout: 12))
         capture("Home")
         sample.tap()
-        let cast = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "投屏，1")).firstMatch
+        let cast = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Cast, video count 1")).firstMatch
         XCTAssertTrue(cast.waitForExistence(timeout: 30))
         cast.tap()
-        let play = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "播放到")).firstMatch
+        let play = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Play on ")).firstMatch
         XCTAssertTrue(play.waitForExistence(timeout: 10))
         sleep(2)
         capture("Cast")
         play.tap()
-        let pause = app.buttons["暂停"].firstMatch
+        let pause = app.buttons["Pause"].firstMatch
         XCTAssertTrue(pause.waitForExistence(timeout: 20))
         sleep(3)
         capture("Remote")
-        app.buttons["停止播放"].tap()
+        app.buttons["Stop playback"].tap()
     }
 }

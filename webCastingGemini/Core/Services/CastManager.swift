@@ -37,7 +37,7 @@ class CastManager: NSObject, ObservableObject {
         stopCasting()
         let playbackURL = CastingManager.shared.useRelay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
         self.currentVideoURL = playbackURL
-        title = video.title.isEmpty ? "正在播放" : video.title
+        title = video.title.isEmpty ? String(localized: "Now playing") : video.title
 
         // Ensure Audio Session is set
         do {
@@ -64,13 +64,13 @@ class CastManager: NSObject, ObservableObject {
         waiting = true
         self.isCasting = true
 
-        self.updateNowPlayingInfo(title: video.title.isEmpty ? "Casting Video" : video.title, url: playbackURL)
+        self.updateNowPlayingInfo(title: video.title.isEmpty ? String(localized: "Now playing") : video.title, url: playbackURL)
         thisStartTimer()
     }
 
     /// Back-compat shim for any existing call sites that pass a bare URL.
     func castVideo(url: URL) {
-        let video = DetectedVideo(title: "Casting Video", url: url, quality: "Auto", isPreferred: false)
+        let video = DetectedVideo(title: String(localized: "Now playing"), url: url, quality: "Auto", isPreferred: false)
         castVideo(video)
     }
     
@@ -172,7 +172,7 @@ class CastManager: NSObject, ObservableObject {
         
         running = player.rate > 0
         waiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-        issue = currentItem.status == .failed ? "无法播放，请更换视频源" : nil
+        issue = currentItem.status == .failed ? String(localized: "Can’t play this video. Try another source.") : nil
         total = duration.isFinite && duration > 0 && duration < 1e9 ? duration : 0
         elapsed = currentTime.isFinite && currentTime >= 0 && currentTime < 1e9 ? currentTime : 0
         seekable = total > 0 && !currentItem.seekableTimeRanges.isEmpty

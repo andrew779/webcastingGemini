@@ -13,10 +13,6 @@ class BookmarkManager: ObservableObject {
     
     init() {
         loadBookmarks()
-        // Seed if empty
-        if UserDefaults.standard.data(forKey: kBookmarksKey) == nil {
-            addBookmark(title: "Google", url: URL(string: "https://www.google.com")!)
-        }
     }
     
     func addBookmark(title: String, url: URL) {

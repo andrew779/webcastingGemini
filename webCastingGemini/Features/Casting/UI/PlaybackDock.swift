@@ -21,18 +21,18 @@ struct PlaybackDock: View {
     private var title: String { remote ? dlna.title : player.title }
 
     private var route: String {
-        if remote { return "DLNA  ·  " + String((dlna.connectedDevice?.name ?? "电视").prefix(while: { $0 != "(" })) }
+        if remote { return "DLNA  ·  " + String((dlna.connectedDevice?.name ?? String(localized: "TV")).prefix(while: { $0 != "(" })) }
         if let name = player.airPlayOutput { return "AirPlay  ·  \(name)" }
-        return player.externalPlayback ? "AirPlay" : "视频播放器"
+        return player.externalPlayback ? "AirPlay" : String(localized: "Video player")
     }
 
     private var status: String {
         if remote {
-            if dlna.connectedDevice?.state == .connecting { return "正在连接" }
-            if dlna.connectedDevice?.state == .buffering || (playing && dlna.position == 0 && dlna.duration == 0) { return "正在加载" }
+            if dlna.connectedDevice?.state == .connecting { return String(localized: "Connecting") }
+            if dlna.connectedDevice?.state == .buffering || (playing && dlna.position == 0 && dlna.duration == 0) { return String(localized: "Loading") }
         } else if let issue = player.issue { return issue }
-        else if player.waiting { return "缓冲中" }
-        return playing ? "播放中" : "已暂停"
+        else if player.waiting { return String(localized: "Buffering") }
+        return playing ? String(localized: "Playing") : String(localized: "Paused")
     }
 
     var body: some View {
@@ -45,7 +45,7 @@ struct PlaybackDock: View {
                             .clipShape(RoundedRectangle(cornerRadius: 7))
                             .overlay(Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.bold()).shadow(radius: 3))
-                    }.buttonStyle(.plain).accessibilityLabel("全屏播放")
+                    }.buttonStyle(.plain).accessibilityLabel(String(localized: "Full screen"))
                 } else if !compact {
                     Image(systemName: "tv.fill").font(.title3).foregroundStyle(LiquidTheme.accent)
                         .frame(width: 46, height: 46).panel()
@@ -62,7 +62,7 @@ struct PlaybackDock: View {
                 if !open { playButton }
                 if !remote && !compact { RoutePickerView().frame(width: 44, height: 44) }
                 if !limited {
-                    IconButton(open ? "chevron.down" : "chevron.up", open ? "收起遥控器" : "展开遥控器") {
+                    IconButton(open ? "chevron.down" : "chevron.up", open ? String(localized: "Collapse controls") : String(localized: "Expand controls")) {
                         expanded.toggle()
                     }
                 }
@@ -78,7 +78,7 @@ struct PlaybackDock: View {
                             self.preview = nil
                         }
                     }
-                    .disabled(!seekable).accessibilityLabel("播放进度")
+                    .disabled(!seekable).accessibilityLabel(String(localized: "Playback position"))
                     .accessibilityAdjustableAction { direction in
                         switch direction {
                         case .increment: seek(elapsed + 15)
@@ -90,18 +90,18 @@ struct PlaybackDock: View {
                     Text(duration > 0 ? clock(duration) : "--:--")
                 }.font(.caption.monospacedDigit()).foregroundStyle(LiquidTheme.muted)
                 HStack(spacing: compact ? 10 : 22) {
-                    IconButton("stop.fill", "停止播放") {
+                    IconButton("stop.fill", String(localized: "Stop playback")) {
                         if remote { dlna.stop() } else { player.stopCasting() }
                     }
-                    IconButton("gobackward.15", "后退 15 秒") { seek(elapsed - 15) }.disabled(!seekable)
+                    IconButton("gobackward.15", String(localized: "Back 15 seconds")) { seek(elapsed - 15) }.disabled(!seekable)
                     playButton
-                    IconButton("goforward.15", "快进 15 秒") { seek(elapsed + 15) }.disabled(!seekable)
+                    IconButton("goforward.15", String(localized: "Forward 15 seconds")) { seek(elapsed + 15) }.disabled(!seekable)
                     if remote {
-                        IconButton("tv.slash", "停止并断开电视") { dlna.disconnect() }
+                        IconButton("tv.slash", String(localized: "Stop and disconnect TV")) { dlna.disconnect() }
                     } else if compact {
                         RoutePickerView().frame(width: 44, height: 44)
                     } else {
-                        IconButton("arrow.up.left.and.arrow.down.right", "全屏播放") { fullScreen = true }
+                        IconButton("arrow.up.left.and.arrow.down.right", String(localized: "Full screen")) { fullScreen = true }
                     }
                 }.font(.title3)
             }
@@ -116,7 +116,7 @@ struct PlaybackDock: View {
                 ZStack(alignment: .topTrailing) {
                     Color.black.ignoresSafeArea()
                     VideoPlayer(player: av)
-                    IconButton("xmark.circle.fill", "退出全屏") { fullScreen = false }.padding()
+                    IconButton("xmark.circle.fill", String(localized: "Exit full screen")) { fullScreen = false }.padding()
                 }.preferredColorScheme(.dark)
             }
         }
@@ -137,7 +137,7 @@ struct PlaybackDock: View {
                 .background(LiquidTheme.accent, in: Circle())
         }
         .buttonStyle(.plain).disabled(busy)
-        .accessibilityLabel(playing ? "暂停" : "播放")
+        .accessibilityLabel(playing ? String(localized: "Pause") : String(localized: "Play"))
     }
 
     private func clock(_ value: Double) -> String {

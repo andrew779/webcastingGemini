@@ -12,26 +12,26 @@ struct CastingDevicePicker: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            PanelHeading(title: "选择 DLNA 电视") { dismiss() }.padding(18)
+            PanelHeading(title: String(localized: "Choose a DLNA TV")) { dismiss() }.padding(18)
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("请确保电视已开机，并与本机连接到同一局域网。")
+                    Text(String(localized: "Turn on your TV and connect it to the same network as this device."))
                         .font(.subheadline).foregroundStyle(LiquidTheme.muted)
                     if manager.discoveredDevices.isEmpty {
                         VStack(spacing: 12) {
                             if delayed || manager.discoveryError != nil {
                                 Image(systemName: "tv.slash").font(.largeTitle)
-                                Text(manager.discoveryError == nil ? "暂未发现电视" : "暂时无法搜索电视").font(.headline)
-                                Text("检查本地网络权限和电视的 DLNA 设置，或使用设备描述地址连接。")
+                                Text(manager.discoveryError == nil ? String(localized: "No TVs found") : String(localized: "Can’t search for TVs")).font(.headline)
+                                Text(String(localized: "Check Local Network access and your TV’s DLNA settings, or connect with its device description URL."))
                                     .font(.footnote).foregroundStyle(LiquidTheme.muted).multilineTextAlignment(.center)
-                                Button("重新搜索") {
+                                Button(String(localized: "Search again")) {
                                     manager.stopScanning()
                                     delayed = false
                                     manager.startScanning()
                                 }.buttonStyle(.bordered)
                             } else {
                                 ProgressView()
-                                Text("正在查找电视…")
+                                Text(String(localized: "Searching for TVs…"))
                             }
                         }.padding(26).frame(maxWidth: .infinity).panel()
                     }
@@ -48,14 +48,14 @@ struct CastingDevicePicker: View {
                             }.padding(16).panel()
                         }.buttonStyle(.plain).disabled(loading || manager.isCasting)
                     }
-                    DisclosureGroup("手动连接", isExpanded: $advanced) {
+                    DisclosureGroup(String(localized: "Connect manually"), isExpanded: $advanced) {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("输入电视提供的完整设备描述 URL").font(.footnote).foregroundStyle(LiquidTheme.muted)
+                            Text(String(localized: "Enter the full device description URL from your TV.")).font(.footnote).foregroundStyle(LiquidTheme.muted)
                             TextField("http://TV-IP:port/description.xml", text: $address)
                                 .textInputAutocapitalization(.never).autocorrectionDisabled()
                                 .textFieldStyle(.plain).padding(12).panel()
                             if let manualError { Text(manualError).font(.footnote).foregroundStyle(.orange) }
-                            Button(loading ? "正在连接…" : "连接电视", action: connect)
+                            Button(loading ? String(localized: "Connecting…") : String(localized: "Connect to TV"), action: connect)
                                 .buttonStyle(.bordered).disabled(loading || address.isEmpty)
                         }.padding(.top, 12)
                     }
@@ -74,7 +74,7 @@ struct CastingDevicePicker: View {
     private func connect() {
         guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["http", "https"].contains(url.scheme), url.host != nil else {
-            manualError = "请输入以 http:// 或 https:// 开头的完整地址。"
+            manualError = String(localized: "Enter the full URL starting with http:// or https://.")
             return
         }
         loading = true

@@ -48,7 +48,7 @@ struct PanelHeading: View {
         HStack {
             Text(title).font(.title2.bold())
             Spacer()
-            IconButton("xmark", "关闭", action: close)
+            IconButton("xmark", String(localized: "Close"), action: close)
         }
     }
 }

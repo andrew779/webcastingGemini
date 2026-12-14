@@ -39,9 +39,9 @@ struct LiquidBrowserView: View {
                         if home { startPage(compact: compact) }
                         if !home, let error = browser.failure {
                             ContentUnavailableView {
-                                Label("页面无法打开", systemImage: "wifi.exclamationmark")
+                                Label(String(localized: "Couldn’t open page"), systemImage: "wifi.exclamationmark")
                             } description: { Text(error) } actions: {
-                                Button("重试") { open(draft) }.buttonStyle(.borderedProminent)
+                                Button(String(localized: "Try again")) { open(draft) }.buttonStyle(.borderedProminent)
                             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(LiquidTheme.background)
                         }
                     }
@@ -97,10 +97,10 @@ struct LiquidBrowserView: View {
         .onChange(of: player.isCasting) { _, active in
             if active { browser.actionSubject.send(.pausePageMedia) }
         }
-        .alert("电视连接", isPresented: Binding(get: { dlna.error != nil }, set: { if !$0 { dlna.error = nil } })) {
-            Button("知道了") { dlna.error = nil }
+        .alert(String(localized: "TV connection"), isPresented: Binding(get: { dlna.error != nil }, set: { if !$0 { dlna.error = nil } })) {
+            Button(String(localized: "Got it")) { dlna.error = nil }
         } message: { Text(dlna.error ?? "") }
-        .alert("请输入有效的网址或关键词", isPresented: $invalidAddress) { Button("好") {} }
+        .alert(String(localized: "Enter a valid URL or search term"), isPresented: $invalidAddress) { Button(String(localized: "OK")) {} }
         .background {
             Group {
                 Button("") { editing = true }.keyboardShortcut("l")
@@ -118,13 +118,13 @@ struct LiquidBrowserView: View {
                 Text("WebCast Z").font(.system(.title3, design: .rounded, weight: .bold)).lineLimit(1)
                 Spacer()
                 if !browser.currentURLString.isEmpty {
-                    IconButton("safari", "返回网页") { home = false; draft = browser.currentURLString }
+                    IconButton("safari", String(localized: "Back to page")) { home = false; draft = browser.currentURLString }
                 }
             } else {
                 if !compact { navigation }
                 AddressBar(browser: browser, draft: $draft, focused: $editing, home: false, open: open)
                 if compact && editing {
-                    Button("取消") { editing = false }.buttonStyle(.plain)
+                    Button(String(localized: "Cancel")) { editing = false }.buttonStyle(.plain)
                 }
             }
             if home || !compact {
@@ -138,14 +138,14 @@ struct LiquidBrowserView: View {
 
     private var navigation: some View {
         HStack(spacing: 0) {
-            IconButton("chevron.left", "后退") { browser.goBack() }.disabled(!browser.canGoBack)
-            IconButton("chevron.right", "前进") { browser.goForward() }.disabled(!browser.canGoForward)
-            IconButton("house", "首页") { browser.actionSubject.send(.pausePageMedia); editing = false; home = true; draft = ""; panel = nil }
+            IconButton("chevron.left", String(localized: "Back")) { browser.goBack() }.disabled(!browser.canGoBack)
+            IconButton("chevron.right", String(localized: "Forward")) { browser.goForward() }.disabled(!browser.canGoForward)
+            IconButton("house", String(localized: "Home")) { browser.actionSubject.send(.pausePageMedia); editing = false; home = true; draft = ""; panel = nil }
         }
     }
 
     private var libraryButton: some View {
-        IconButton("book", "书签与历史") { showHistory = false; toggle(.library) }
+        IconButton("book", String(localized: "Bookmarks and history")) { showHistory = false; toggle(.library) }
             .keyboardShortcut("b", modifiers: [.command, .shift])
     }
 
@@ -199,28 +199,28 @@ struct LiquidBrowserView: View {
                     .font(.system(size: compact ? 50 : 65, weight: .medium))
                     .foregroundStyle(LinearGradient(colors: [.white, LiquidTheme.accent], startPoint: .topLeading, endPoint: .bottomTrailing))
                     .shadow(color: .purple.opacity(0.5), radius: 26).accessibilityHidden(true)
-                Text("今天看什么？").font(.system(size: compact ? 30 : 38, weight: .bold)).padding(.top, 16)
-                Text("打开视频网站，选好影片后点「投屏」")
+                Text(String(localized: "What’s on today?")).font(.system(size: compact ? 30 : 38, weight: .bold)).padding(.top, 16)
+                Text(String(localized: "Open a video page, then tap Cast.")).multilineTextAlignment(.center)
                     .font(.subheadline).foregroundStyle(LiquidTheme.muted).padding(.top, 8)
                 AddressBar(browser: browser, draft: $draft, focused: $editing, home: true, open: open)
                     .padding(.top, 26)
                 HStack(spacing: 12) {
-                    shortcut("示例视频", icon: "play.fill", color: LiquidTheme.mint) { open("https://andrew779.github.io/webcastingGemini/") }
+                    shortcut(String(localized: "Sample video"), icon: "play.fill", color: LiquidTheme.mint) { open(AppPages.sample) }
                     ForEach(bookmarks.bookmarks.prefix(compact ? 1 : 3)) { item in
                         shortcut(item.title, icon: "bookmark.fill", color: LiquidTheme.accent) { open(item.url.absoluteString) }
                     }
-                    IconButton("ellipsis", "全部书签") { showHistory = false; panel = .library }
+                    IconButton("ellipsis", String(localized: "All bookmarks")) { showHistory = false; panel = .library }
                         .background(LiquidTheme.raised, in: Circle())
                 }.padding(.top, 20)
                 HStack(spacing: 22) {
-                    Button("使用帮助") { open("https://andrew779.github.io/webcastingGemini/support.html") }
-                    Button("隐私政策") { open("https://andrew779.github.io/webcastingGemini/privacy.html") }
+                    Button(String(localized: "Help")) { open(AppPages.support) }
+                    Button(String(localized: "Privacy policy")) { open(AppPages.privacy) }
                 }.font(.footnote).padding(.top, 18)
                 if !history.history.isEmpty {
                     HStack {
-                        Text("最近播放").font(.headline)
+                        Text(String(localized: "Recently played")).font(.headline)
                         Spacer()
-                        Button("全部历史") { showHistory = true; panel = .library }.font(.subheadline)
+                        Button(String(localized: "View history")) { showHistory = true; panel = .library }.font(.subheadline)
                     }.padding(.top, compact ? 36 : 52).padding(.bottom, 8)
                     ForEach(history.history.prefix(4)) { item in
                         SiteRow(title: item.title, url: item.url) { open(item.url.absoluteString) }

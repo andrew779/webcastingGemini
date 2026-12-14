@@ -236,7 +236,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             guard self.viewModel?.generation == generation else { return }
             let resolvedTitle: String = {
                 if !pageTitle.isEmpty { return pageTitle }
-                return self.webView.title?.isEmpty == false ? self.webView.title! : "Detected Video"
+                return self.webView.title?.isEmpty == false ? self.webView.title! : String(localized: "Detected video")
             }()
             let lower = validUrl.absoluteString.lowercased()
             let quality: String

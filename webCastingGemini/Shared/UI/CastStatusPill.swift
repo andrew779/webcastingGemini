@@ -10,7 +10,7 @@ struct CastStatusPill: View {
     private var label: String {
         if let name = dlna.connectedDevice?.name { return String(name.prefix(while: { $0 != "(" })) }
         if player.externalPlayback || player.airPlayOutput != nil { return "AirPlay" }
-        return "投屏"
+        return String(localized: "Cast")
     }
 
     var body: some View {
@@ -27,7 +27,7 @@ struct CastStatusPill: View {
             .frame(minWidth: 44, minHeight: 40).background(LiquidTheme.purple, in: Capsule())
             .frame(minHeight: 44).contentShape(Rectangle())
         }
-        .buttonStyle(.plain).accessibilityLabel("\(label)，\(count) 个视频")
-        .help("选择视频与播放设备").keyboardShortcut("k", modifiers: .command)
+        .buttonStyle(.plain).accessibilityLabel(String(localized: "\(label), video count \(count)"))
+        .help(String(localized: "Choose a video and playback device")).keyboardShortcut("k", modifiers: .command)
     }
 }
