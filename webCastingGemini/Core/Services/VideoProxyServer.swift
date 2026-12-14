@@ -52,10 +52,9 @@ final class VideoProxyServer: NSObject {
                     if let p = listener.port {
                         self.port = p.rawValue
                         self.lanIP = Self.findLANIP()
-                        print("VideoProxyServer: ready on \(self.lanIP ?? "127.0.0.1"):\(p.rawValue)")
                     }
-                case .failed(let err):
-                    print("VideoProxyServer: listener failed: \(err)")
+                case .failed:
+                    print("Video relay unavailable")
                 default:
                     break
                 }
@@ -64,7 +63,6 @@ final class VideoProxyServer: NSObject {
             self.listener = listener
             self.started = true
         } catch {
-            print("VideoProxyServer: failed to start: \(error)")
         }
     }
 
@@ -214,7 +212,6 @@ final class VideoProxyServer: NSObject {
                          body: outBody,
                          on: conn)
         } catch {
-            print("VideoProxyServer: upstream error for \(entry.url): \(error)")
             sendStatus(502, on: conn)
         }
     }

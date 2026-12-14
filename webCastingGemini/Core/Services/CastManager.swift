@@ -59,9 +59,6 @@ class CastManager: NSObject, ObservableObject {
                 self?.externalPlayback = player.isExternalPlaybackActive
             }
         }
-        // Monitor status
-        self.player?.addObserver(self, forKeyPath: "currentItem.status", options: [.new, .initial], context: nil)
-        self.player?.addObserver(self, forKeyPath: "currentItem.error", options: [.new, .initial], context: nil)
 
         self.player?.play()
         waiting = true
@@ -87,26 +84,6 @@ class CastManager: NSObject, ObservableObject {
         }
     }
 
-    // KVO for debugging
-    override func observeValue(forKeyPath keyPath: String?, of object: Any?, change: [NSKeyValueChangeKey : Any]?, context: UnsafeMutableRawPointer?) {
-        if keyPath == "currentItem.status" {
-            if let status = player?.currentItem?.status {
-                if status == .failed {
-                    print("CastManager Debug: PlayerItem Failed: \(String(describing: player?.currentItem?.error))")
-                    if let errorLog = player?.currentItem?.errorLog() {
-                         print("CastManager Debug: Error Log: \(errorLog)")
-                    }
-                } else if status == .readyToPlay {
-                    print("CastManager Debug: Ready To Play")
-                }
-            }
-        } else if keyPath == "currentItem.error" {
-             if let error = player?.currentItem?.error {
-                 print("CastManager Debug: Error Observed: \(error)")
-             }
-        }
-    }
-    
     func stopCasting() {
         running = false
         waiting = false
@@ -118,8 +95,6 @@ class CastManager: NSObject, ObservableObject {
         routeObservation = nil
         externalPlayback = false
         airPlayOutput = nil
-        player?.removeObserver(self, forKeyPath: "currentItem.status")
-        player?.removeObserver(self, forKeyPath: "currentItem.error")
         self.player?.pause()
         self.player = nil
         self.isCasting = false

@@ -159,6 +159,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
 
         let kind = (body["kind"] as? String) ?? "video"
         switch kind {
+        #if DEBUG
         case "log":
             let level = (body["level"] as? String) ?? "log"
             let msg = (body["message"] as? String) ?? ""
@@ -168,7 +169,9 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             let src = (body["source"] as? String) ?? ""
             let line = (body["line"] as? Int) ?? 0
             print("[WebView/ERROR] \(msg) at \(src):\(line)")
+        #endif
         default:
+            guard kind == "video" else { return }
             guard let urlString = body["url"] as? String, let url = URL(string: urlString) else { return }
             let title = (body["title"] as? String) ?? ""
             let pageURL = (body["pageUrl"] as? String) ?? webView.url?.absoluteString

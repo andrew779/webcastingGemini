@@ -115,7 +115,7 @@ struct LiquidBrowserView: View {
         HStack(spacing: compact ? 4 : 10) {
             if home {
                 Image(systemName: "play.tv.fill").font(.title2).foregroundStyle(LiquidTheme.accent).accessibilityHidden(true)
-                Text("Web Caster").font(.system(.title3, design: .rounded, weight: .bold)).lineLimit(1)
+                Text("WebCast Z").font(.system(.title3, design: .rounded, weight: .bold)).lineLimit(1)
                 Spacer()
                 if !browser.currentURLString.isEmpty {
                     IconButton("safari", "返回网页") { home = false; draft = browser.currentURLString }
@@ -205,13 +205,17 @@ struct LiquidBrowserView: View {
                 AddressBar(browser: browser, draft: $draft, focused: $editing, home: true, open: open)
                     .padding(.top, 26)
                 HStack(spacing: 12) {
-                    shortcut("酷播", icon: "play.fill", color: LiquidTheme.mint) { open("https://www.kubb.tv") }
+                    shortcut("示例视频", icon: "play.fill", color: LiquidTheme.mint) { open("https://andrew779.github.io/webcastingGemini/") }
                     ForEach(bookmarks.bookmarks.prefix(compact ? 1 : 3)) { item in
                         shortcut(item.title, icon: "bookmark.fill", color: LiquidTheme.accent) { open(item.url.absoluteString) }
                     }
                     IconButton("ellipsis", "全部书签") { showHistory = false; panel = .library }
                         .background(LiquidTheme.raised, in: Circle())
                 }.padding(.top, 20)
+                HStack(spacing: 22) {
+                    Button("使用帮助") { open("https://andrew779.github.io/webcastingGemini/support.html") }
+                    Button("隐私政策") { open("https://andrew779.github.io/webcastingGemini/privacy.html") }
+                }.font(.footnote).padding(.top, 18)
                 if !history.history.isEmpty {
                     HStack {
                         Text("最近播放").font(.headline)

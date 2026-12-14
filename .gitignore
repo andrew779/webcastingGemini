@@ -1,0 +1,7 @@
+.DS_Store
+/build/
+xcuserdata/
+*.ipa
+*.xcarchive/
+*.p8
+*.mobileprovision
