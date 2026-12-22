@@ -125,3 +125,6 @@
 "Relay could not read the video (716). Reload the page or try another source." = "Relay could not read the video (716). Reload the page or try another source.";
 "TV contacted the relay but playback did not start (716). Try another source or AirPlay." = "TV contacted the relay but playback did not start (716). Try another source or AirPlay.";
 "Relay sent data but the TV could not play it (716). Try MP4 or AirPlay." = "Relay sent data but the TV could not play it (716). Try MP4 or AirPlay.";
+"Preparing TV stream %d%%" = "Preparing TV stream %d%%";
+"TV rejected the HLS playlist (501). Try a different source or AirPlay." = "TV rejected the HLS playlist (501). Try a different source or AirPlay.";
+"TV could not complete %@ (501). Try another source or AirPlay." = "TV could not complete %@ (501). Try another source or AirPlay.";

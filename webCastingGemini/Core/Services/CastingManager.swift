@@ -12,6 +12,11 @@ final class CastingManager: ObservableObject {
     @Published private(set) var hasPosition = false
     @Published private(set) var seekAllowed = true
     @Published private(set) var busy = false
+    @Published private(set) var preparation: Int?
+    private var streamURL: URL?
+    private var seekURL: URL?
+    private var streamOffset = 0
+    private var streamDuration = 0
     @Published var useRelay = false
     @Published var error: String?
 
@@ -57,6 +62,7 @@ final class CastingManager: ObservableObject {
     }
 
     private func invalidate() {
+        preparation = nil
         revision = UUID()
         poll?.cancel()
         operation?.cancel()
@@ -65,6 +71,12 @@ final class CastingManager: ObservableObject {
 
     private func reset() {
         invalidate()
+        if let streamURL { VideoProxyServer.shared.removeStream(streamURL) }
+        if let seekURL { VideoProxyServer.shared.removeStream(seekURL) }
+        seekURL = nil
+        streamOffset = 0
+        streamDuration = 0
+        streamURL = nil
         connectedDevice?.state = .connected
         position = 0
         duration = 0
@@ -95,10 +107,23 @@ final class CastingManager: ObservableObject {
     func stop() { perform(.stop) }
     func seek(_ seconds: Int) {
         guard canSeek else { return }
-        perform(.seek(min(duration, max(0, seconds))))
+        let target = min(duration, max(0, seconds))
+        // Some webOS renderers advertise Seek but reject REL_TIME on raw TS.
+        // Reopen at a segment boundary and keep the UI on the full timeline.
+        if let streamURL, let (url, offset, remaining) = VideoProxyServer.shared.restartStream(streamURL, at: target) {
+            let paused = connectedDevice?.state == .paused
+            if let seekURL { VideoProxyServer.shared.removeStream(seekURL) }
+            seekURL = url
+            streamOffset = offset
+            position = offset
+            connectedDevice?.state = .connecting
+            perform(.load(url, title: title, mime: "video/mp2t", duration: remaining), replacing: true, pauseAfterLoad: paused)
+        } else {
+            perform(.seek(target))
+        }
     }
 
-    private func perform(_ command: DLNACommand, disconnect: Bool = false, replacing: Bool = false, relayVideo: DetectedVideo? = nil) {
+    private func perform(_ command: DLNACommand, disconnect: Bool = false, replacing: Bool = false, relayVideo: DetectedVideo? = nil, pauseAfterLoad: Bool = false) {
         guard let device = connectedDevice else { return }
         if busy, command.name != "Stop" { return }
         invalidate()
@@ -107,13 +132,33 @@ final class CastingManager: ObservableObject {
         error = nil
         operation = Task {
             var outgoing = command
-            var relayURL: URL?
+            var relayURL: URL? = seekURL
             if let video = relayVideo, case .load(_, let title, let mime, let length) = command {
                 do {
                     let url = try await VideoProxyServer.shared.proxiedURL(for: video, receiver: device.host)
                     guard revision == token else { return }
                     relayURL = url
                     outgoing = .load(url, title: title, mime: mime, duration: length)
+                    // LG webOS can accept SetAVTransportURI but reject the playlist
+                    // on Play before requesting even one MPEG-TS segment.
+                    if url.pathExtension == "m3u8", device.modelName.uppercased().hasPrefix("LG ") || device.name.uppercased().contains("LG WEBOS") {
+                        preparation = 0
+                        let stream = try? await VideoProxyServer.shared.transportURL(for: url) { [weak self] percent in
+                            guard let self, self.revision == token else { return }
+                            self.preparation = percent
+                        }
+                        guard revision == token else {
+                            if let stream { VideoProxyServer.shared.removeStream(stream.0) }
+                            return
+                        }
+                        preparation = nil
+                        if let (local, seconds) = stream {
+                            streamDuration = seconds
+                            streamURL = local
+                            relayURL = local
+                            outgoing = .load(local, title: title, mime: "video/mp2t", duration: seconds)
+                        }
+                    }
                 } catch {
                     guard revision == token else { return }
                     self.error = String(localized: "Relay unavailable. Check Wi-Fi or turn off relay.")
@@ -138,6 +183,15 @@ final class CastingManager: ObservableObject {
                     try await service.send(outgoing, to: device)
                     guard revision == token else { return }
                     connectedDevice?.state = .buffering
+                    if pauseAfterLoad {
+                        outgoing = .pause
+                        do { try await service.send(.pause, to: device) }
+                        catch {
+                            guard revision == token else { return }
+                            self.error = error.localizedDescription
+                        }
+                        guard revision == token else { return }
+                    }
                 }
             } catch {
                 guard revision == token else { return }
@@ -148,6 +202,12 @@ final class CastingManager: ObservableObject {
                             self.error = String(localized: "The TV timed out starting playback. Keep the app open and try again.")
                         } else {
                             self.error = String(localized: "The TV timed out loading the video address. Check Wi-Fi and try again.")
+                        }
+                    } else if case DLNAError.fault("501") = error, let relayURL {
+                        if relayURL.pathExtension == "m3u8" {
+                            self.error = String(localized: "TV rejected the HLS playlist (501). Try a different source or AirPlay.")
+                        } else {
+                            self.error = String(format: String(localized: "TV could not complete %@ (501). Try another source or AirPlay."), outgoing.name)
                         }
                     } else if case DLNAError.fault("716") = error, let relayURL {
                         switch VideoProxyServer.shared.status(for: relayURL) {
@@ -204,11 +264,11 @@ final class CastingManager: ObservableObject {
                         guard revision == token else { return }
                         let elapsed = DLNACommand.seconds(values?["RelTime"])
                         hasPosition = elapsed != nil
-                        position = elapsed ?? 0
-                        duration = DLNACommand.seconds(values?["TrackDuration"]) ?? 0
+                        position = streamOffset + (elapsed ?? 0)
+                        duration = streamDuration > 0 ? streamDuration : (DLNACommand.seconds(values?["TrackDuration"]) ?? 0)
                         if attempts % 10 == 0, let actions = try? await service.send(.actions, to: device)["Actions"],
                            revision == token, !actions.isEmpty {
-                            seekAllowed = actions.uppercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "SEEK" }
+                            seekAllowed = streamURL != nil || actions.uppercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "SEEK" }
                         }
                     }
                 } catch {

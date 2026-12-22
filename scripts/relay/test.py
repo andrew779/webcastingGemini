@@ -8,7 +8,12 @@ import threading
 
 class Origin(BaseHTTPRequestHandler):
     def do_HEAD(self):
-        self.send_error(405)
+        if self.path in ("/a.ts", "/b.ts"):
+            self.send_response(200)
+            self.send_header("Content-Length", "188")
+            self.end_headers()
+        else:
+            self.send_error(405)
 
     def do_GET(self):
         if self.path == "/bad":
@@ -22,6 +27,9 @@ class Origin(BaseHTTPRequestHandler):
         else:
             assert not requested
             data = {
+                "/vod.m3u8": b"#EXTM3U\n#EXTINF:4,\na.ts\n#EXTINF:7,\nb.ts\n#EXT-X-ENDLIST\n",
+                "/a.ts": b"G" + b"a" * 187,
+                "/b.ts": b"G" + b"b" * 187,
                 "/master": b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nv/index\n",
                 "/v/index": b"#EXTM3U\n#EXTINF:2,\nx.ts\n",
                 "/v/x.ts": b"segment",
@@ -41,6 +49,7 @@ if __name__ == "__main__":
             "xcrun", "swiftc", "-O", "-default-isolation", "MainActor",
             app / "Shared/Models/DetectedVideo.swift",
             app / "Core/Services/VideoProxyServer.swift",
+            app / "Core/Services/TransportStream.swift",
             app / "Core/Services/VideoProber.swift",
             here / "Check.swift", "-o", binary,
         ], check=True)

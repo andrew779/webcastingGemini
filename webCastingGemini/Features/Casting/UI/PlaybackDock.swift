@@ -28,6 +28,9 @@ struct PlaybackDock: View {
 
     private var status: String {
         if remote {
+            if let percent = dlna.preparation {
+                return String(format: String(localized: "Preparing TV stream %d%%"), percent)
+            }
             if dlna.connectedDevice?.state == .connecting { return String(localized: "Connecting") }
             if dlna.connectedDevice?.state == .buffering || (playing && dlna.position == 0 && dlna.duration == 0) { return String(localized: "Loading") }
         } else if let issue = player.issue { return issue }

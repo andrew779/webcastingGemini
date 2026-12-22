@@ -125,3 +125,6 @@
 "Relay could not read the video (716). Reload the page or try another source." = "中转无法读取视频（716）。请刷新网页或更换视频源。";
 "TV contacted the relay but playback did not start (716). Try another source or AirPlay." = "电视已连接中转，但未开始播放（716）。请更换视频源或使用 AirPlay。";
 "Relay sent data but the TV could not play it (716). Try MP4 or AirPlay." = "中转已发送数据，电视无法播放（716）。请尝试 MP4 或 AirPlay。";
+"Preparing TV stream %d%%" = "正在准备视频 %d%%";
+"TV rejected the HLS playlist (501). Try a different source or AirPlay." = "电视拒绝了 HLS 播放列表（501）。请尝试其他播放源或 AirPlay。";
+"TV could not complete %@ (501). Try another source or AirPlay." = "电视无法完成 %@（501）。请尝试其他播放源或 AirPlay。";

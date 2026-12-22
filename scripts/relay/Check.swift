@@ -42,6 +42,22 @@ import Foundation
         precondition(r.statusCode == 206 && d.count == 8)
       }
     }
+    let vod = try await proxy.proxiedURL(for: DetectedVideo(
+      title: "VOD", url: URL(string: base + "/vod.m3u8")!, quality: "HLS", isPreferred: true))
+    let (stream, duration) = try await proxy.transportURL(for: vod) { _ in }
+    let (_, head) = try await fetch(stream, true)
+    precondition(duration == 11 && head.expectedContentLength == 376)
+    let (cross, response) = try await fetch(stream, false, "bytes=186-190")
+    precondition(response.statusCode == 206 && cross == Data("aaGbb".utf8))
+    let (_, invalid) = try await fetch(stream, false, "bytes=376-")
+    precondition(invalid.statusCode == 416)
+    let (seek, offset, remaining) = proxy.restartStream(stream, at: 6)!
+    let (tail, _) = try await fetch(seek)
+    precondition(offset == 4 && remaining == 7 && tail.count == 188 && tail.last == 98)
+    proxy.removeStream(stream)
+    proxy.removeStream(seek)
+    let (_, removed) = try await fetch(seek)
+    precondition(removed.statusCode == 404)
     print("Relay integration passed")
   }
 }

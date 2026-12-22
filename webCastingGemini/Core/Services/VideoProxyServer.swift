@@ -29,6 +29,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         let url: URL
         let referer: String?
         let userAgent: String?
+        var stream: TransportStream? = nil
     }
 
     private let stateLock = NSLock()
@@ -81,6 +82,87 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
             try await Task.sleep(for: .milliseconds(30))
         }
         throw URLError(.cannotConnectToHost)
+    }
+
+    func transportURL(for relay: URL, progress: @escaping @MainActor @Sendable (Int) -> Void) async throws -> (URL, Int) {
+        guard var source = entry(for: relay.deletingPathExtension().lastPathComponent), source.playlist else {
+            throw URLError(.unsupportedURL)
+        }
+        let stream = try await TransportStream.prepare(request(for: source), session: upstream, progress: progress)
+        try Task.checkCancellation()
+        source.stream = stream
+        let token = registerEntry(source)
+        return (relay.deletingLastPathComponent().appendingPathComponent(token + ".ts"), stream.duration)
+    }
+
+    func restartStream(_ root: URL, at seconds: Int) -> (URL, Int, Int)? {
+        guard var source = entry(for: root.deletingPathExtension().lastPathComponent),
+              let full = source.stream else { return nil }
+        let (suffix, offset) = full.starting(at: seconds)
+        source.stream = suffix
+        let url = root.deletingLastPathComponent().appendingPathComponent(registerEntry(source) + ".ts")
+        return (url, offset, suffix.duration)
+    }
+
+    func removeStream(_ url: URL) {
+        let token = url.deletingPathExtension().lastPathComponent
+        entriesLock.withLock {
+            if entries[token]?.stream != nil { entries[token] = nil }
+        }
+    }
+
+    private func request(for entry: Entry) -> URLRequest {
+        var req = URLRequest(url: entry.url)
+        req.setValue(entry.referer, forHTTPHeaderField: "Referer")
+        req.setValue(entry.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.timeoutInterval = 30
+        return req
+    }
+
+    private func sendStream(_ stream: TransportStream, entry: Entry, range: String?, head: Bool, conn: NWConnection) async {
+        guard let wanted = TransportStream.range(range, length: stream.length) else {
+            let reply = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(stream.length)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            try? await write(Data(reply.utf8), to: conn)
+            conn.cancel()
+            return
+        }
+        var reply = range == nil ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 206 Partial Content\r\n"
+        if range != nil { reply += "Content-Range: bytes \(wanted.lowerBound)-\(wanted.upperBound - 1)/\(stream.length)\r\n" }
+        reply += "Content-Type: video/MP2T\r\nContent-Length: \(wanted.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        var initial = Data(reply.utf8)
+        var sent = false
+        do {
+            if head { try await write(initial, to: conn); conn.cancel(); return }
+            for part in stream.parts where wanted.overlaps(part.bytes) {
+                var req = request(for: entry)
+                req.url = part.url
+                let (data, response) = try await upstream.data(for: req)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                    if let http = response as? HTTPURLResponse { entry.report.record(.http(http.statusCode)) }
+                    throw URLError(.badServerResponse)
+                }
+                guard data.count == part.bytes.count, data.first == 0x47 else { throw URLError(.cannotDecodeContentData) }
+                let start = max(0, wanted.lowerBound - part.bytes.lowerBound)
+                let end = min(data.count, wanted.upperBound - part.bytes.lowerBound)
+                if !sent {
+                    initial.append(data[start..<end])
+                    try await write(initial, to: conn)
+                    initial.removeAll()
+                    sent = true
+                    entry.report.record(.sent)
+                } else {
+                    try await write(data.subdata(in: start..<end), to: conn)
+                }
+            }
+            conn.cancel()
+        } catch {
+            if sent { conn.cancel() }
+            else {
+                if case .requested = entry.report.value { entry.report.record(.failed) }
+                sendStatus(502, on: conn)
+            }
+        }
     }
 
     @discardableResult
@@ -165,10 +247,12 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     }
 
     private func proxy(entry: Entry, clientHeaders: [String: String], conn: NWConnection, isHead: Bool) async {
-        var req = URLRequest(url: entry.url)
+        if let stream = entry.stream {
+            await sendStream(stream, entry: entry, range: clientHeaders["range"], head: isHead, conn: conn)
+            return
+        }
+        var req = request(for: entry)
         req.httpMethod = isHead && !entry.playlist ? "HEAD" : "GET"
-        if let r = entry.referer, !r.isEmpty { req.setValue(r, forHTTPHeaderField: "Referer") }
-        if let ua = entry.userAgent, !ua.isEmpty { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
         // Forward Range so AVPlayer / Range-aware DLNA receivers can seek.
         if !entry.playlist, let range = clientHeaders["range"] { req.setValue(range, forHTTPHeaderField: "Range") }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
