@@ -33,9 +33,25 @@ class CastManager: NSObject, ObservableObject {
         setupRemoteCommands()
     }
     
+    private var preparing: Task<Void, Never>?
+
     func castVideo(_ video: DetectedVideo) {
         stopCasting()
-        let playbackURL = CastingManager.shared.useRelay ? VideoProxyServer.shared.proxiedURL(for: video) : video.url
+        guard CastingManager.shared.useRelay else { startPlayer(video, video.url); return }
+        preparing = Task {
+            do {
+                let url = try await VideoProxyServer.shared.proxiedURL(for: video)
+                guard !Task.isCancelled else { return }
+                startPlayer(video, url)
+            } catch {
+                if !Task.isCancelled {
+                    CastingManager.shared.error = String(localized: "Relay unavailable. Check Wi-Fi or turn off relay.")
+                }
+            }
+        }
+    }
+
+    private func startPlayer(_ video: DetectedVideo, _ playbackURL: URL) {
         self.currentVideoURL = playbackURL
         title = video.title.isEmpty ? String(localized: "Now playing") : video.title
 
@@ -85,6 +101,8 @@ class CastManager: NSObject, ObservableObject {
     }
 
     func stopCasting() {
+        preparing?.cancel()
+        preparing = nil
         running = false
         waiting = false
         elapsed = 0

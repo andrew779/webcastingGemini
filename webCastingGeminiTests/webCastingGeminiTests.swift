@@ -56,6 +56,15 @@ private final class Renderer: URLProtocol, @unchecked Sendable {
 
 @MainActor
 struct CastingTests {
+    @Test func videoStartupTimeouts() {
+        let url = URL(string: "http://tv.test/video.mp4")!
+        #expect(DLNACommand.load(url).timeout == 25)
+        #expect(DLNACommand.play.timeout == 25)
+        for action in [DLNACommand.transport, .position, .pause, .stop, .seek(5)] {
+            #expect(action.timeout == 5)
+        }
+    }
+
     @Test func discoveryAndTime() {
         #expect(DLNAService.location("HTTP/1.1 200 OK\r\nLoCaTion: http://tv.test/root.xml\r\n")?.path == "/root.xml")
         #expect(DLNAService.location("NOTIFY * HTTP/1.1\r\nLOCATION: http://tv.test/") == nil)

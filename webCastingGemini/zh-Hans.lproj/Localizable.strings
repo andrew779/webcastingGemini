@@ -106,3 +106,6 @@
 "View history" = "全部历史";
 "What’s on today?" = "今天看什么？";
 "Your TV can’t play this video. Try another source." = "电视无法播放此视频，请更换视频源。";
+"The TV timed out starting playback. Keep the app open and try again." = "电视开始播放时超时，请保持应用在前台并重试。";
+"The TV timed out loading the video address. Check Wi-Fi and try again." = "电视加载视频地址超时，请检查 Wi-Fi 后重试。";
+"The TV couldn’t fetch this video (716). Enable relay in Playback settings and try again." = "电视无法获取视频（716）。请在播放设置中开启中转后重试。";

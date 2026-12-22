@@ -74,6 +74,13 @@ enum DLNACommand {
         }
     }
 
+    var timeout: TimeInterval {
+        switch self {
+        case .load, .play: return 25
+        default: return 5
+        }
+    }
+
     var arguments: String {
         switch self {
         case .load(let url, let title, let mime, let duration):
@@ -140,7 +147,7 @@ final class DLNAService {
     @discardableResult
     func send(_ command: DLNACommand, to device: CastDevice) async throws -> [String:String] {
         guard let url = device.controlURL.flatMap(URL.init(string:)) else { throw DLNAError.invalidResponse }
-        var request = URLRequest(url: url, timeoutInterval: 5)
+        var request = URLRequest(url: url, timeoutInterval: command.timeout)
         request.httpMethod = "POST"
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
         let type = device.transportService

@@ -2,90 +2,66 @@ import Foundation
 import Network
 import Darwin
 
-/// In-process HTTP server that re-streams video URLs while injecting the
-/// captured `Referer` / `User-Agent` headers. Many CDNs (especially Chinese
-/// streaming sites like iyifan.tv) reject requests without a matching Referer
-/// even when AVPlayer or a DLNA receiver tries to fetch the URL directly.
-///
-/// Usage:
-///   let proxied = VideoProxyServer.shared.proxiedURL(for: video)
-///   AVPlayer(url: proxied)            // AirPlay-friendly
-///   dlna.loadMedia(url: proxied, ...) // DLNA-friendly (binds on LAN IP)
-///
-/// For HLS playlists we rewrite child URIs (variant playlists, segments, keys,
-/// init MAPs) so every downstream request also flows through the proxy.
-final class VideoProxyServer: NSObject {
+/// Each relay URL carries a random token. Only playlists need full buffering.
+nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     static let shared = VideoProxyServer()
 
     struct Entry {
+        let origin: String
         let url: URL
         let referer: String?
         let userAgent: String?
     }
 
-    private(set) var port: UInt16 = 0
-    private(set) var lanIP: String?
-
+    private let stateLock = NSLock()
+    private var port: UInt16?
     private var listener: NWListener?
     private var entries: [String: Entry] = [:]
     private let entriesLock = NSLock()
     private let queue = DispatchQueue(label: "VideoProxyServer.network", qos: .userInitiated)
-    private var started = false
+    private let upstream = URLSession(configuration: .ephemeral)
 
-    // MARK: - Lifecycle
-
-    func ensureStarted() {
-        objc_sync_enter(self)
-        defer { objc_sync_exit(self) }
-        guard !started else { return }
-        do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            let listener = try NWListener(using: params)
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.handleConnection(conn)
-            }
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self = self else { return }
-                switch state {
-                case .ready:
-                    if let p = listener.port {
-                        self.port = p.rawValue
-                        self.lanIP = Self.findLANIP()
+    private func start() throws {
+        try stateLock.withLock {
+            guard listener == nil else { return }
+            let server = try NWListener(using: .tcp)
+            server.newConnectionHandler = { [weak self] conn in self?.handleConnection(conn) }
+            server.stateUpdateHandler = { [weak self, weak server] state in
+                guard let self, let server else { return }
+                self.stateLock.withLock {
+                    guard self.listener === server else { return }
+                    switch state {
+                    case .ready: self.port = server.port?.rawValue
+                    case .failed, .cancelled:
+                        self.port = nil
+                        self.listener = nil
+                    default: break
                     }
-                case .failed:
-                    print("Video relay unavailable")
-                default:
-                    break
                 }
             }
-            listener.start(queue: queue)
-            self.listener = listener
-            self.started = true
-        } catch {
+            listener = server
+            server.start(queue: queue)
         }
     }
 
-    /// Returns a proxied URL the player/TV can fetch, or the original URL if
-    /// no headers need injecting (or the proxy failed to start).
-    func proxiedURL(for video: DetectedVideo) -> URL {
-        let hasReferer = (video.referer?.isEmpty == false)
-        let hasUA = (video.userAgent?.isEmpty == false)
-        guard hasReferer || hasUA else { return video.url }
-
-        ensureStarted()
-
-        // Wait briefly for the listener to bind a port.
-        let deadline = Date().addingTimeInterval(2)
-        while port == 0 && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
+    @MainActor
+    func proxiedURL(for video: DetectedVideo, receiver: String? = nil) async throws -> URL {
+        try start()
+        for _ in 0..<100 {
+            try Task.checkCancellation()
+            let (active, port) = stateLock.withLock { (listener != nil, self.port) }
+            guard active else { break }
+            if let port {
+                guard let host = Self.findLANIP(receiver: receiver) else { break }
+                let origin = "http://\(host):\(port)"
+                let token = registerEntry(Entry(origin: origin, url: video.url, referer: video.referer, userAgent: video.userAgent))
+                let ext = video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension
+                if let url = URL(string: "\(origin)/p/\(token)\(ext)") { return url }
+                break
+            }
+            try await Task.sleep(for: .milliseconds(30))
         }
-        guard port != 0 else { return video.url }
-
-        let token = registerEntry(Entry(url: video.url, referer: video.referer, userAgent: video.userAgent))
-        let host = lanIP ?? "127.0.0.1"
-        let ext = video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension
-        return URL(string: "http://\(host):\(port)/p/\(token)\(ext)") ?? video.url
+        throw URLError(.cannotConnectToHost)
     }
 
     @discardableResult
@@ -161,7 +137,8 @@ final class VideoProxyServer: NSObject {
         guard let entry = entry(for: rest) else {
             sendStatus(404, on: conn); return
         }
-        let isHead = request.method.uppercased() == "HEAD"
+        guard ["GET", "HEAD"].contains(request.method) else { sendStatus(405, on: conn); return }
+        let isHead = request.method == "HEAD"
         Task.detached { [weak self] in
             await self?.proxy(entry: entry, clientHeaders: request.headers, conn: conn, isHead: isHead)
         }
@@ -177,49 +154,67 @@ final class VideoProxyServer: NSObject {
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.timeoutInterval = 30
 
+        var sentHeaders = false
         do {
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse else {
-                sendStatus(502, on: conn); return
+            let (bytes, response) = try await upstream.bytes(for: req)
+            defer { bytes.task.cancel() }
+            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            let type = http.mimeType?.lowercased() ?? ""
+            let playlist = type.contains("mpegurl") || entry.url.pathExtension.lowercased() == "m3u8"
+            let rewrite = playlist && !isHead && http.statusCode == 200
+            var body = Data()
+            if rewrite {
+                for try await byte in bytes {
+                    guard body.count < 8 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
+                    body.append(byte)
+                }
+                body = rewriteManifest(data: body, manifestURL: http.url ?? entry.url,
+                                       origin: entry.origin, referer: entry.referer, userAgent: entry.userAgent)
             }
-
-            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            let isManifest = !isHead && (
-                contentType.contains("mpegurl")
-                || entry.url.absoluteString.lowercased().contains(".m3u8")
-            )
-
-            let outBody: Data
-            let overrideType: String?
-            let overrideLength: Int?
-            if isManifest {
-                outBody = rewriteManifest(data: data,
-                                          manifestURL: entry.url,
-                                          referer: entry.referer,
-                                          userAgent: entry.userAgent)
-                overrideType = contentType.isEmpty ? "application/vnd.apple.mpegurl" : nil
-                overrideLength = outBody.count
-            } else {
-                outBody = isHead ? Data() : data
-                overrideType = nil
-                overrideLength = nil
+            let headers = filteredHeaders(from: http, overrideLength: rewrite ? body.count : nil,
+                                          overrideType: playlist && type.isEmpty ? "application/vnd.apple.mpegurl" : nil)
+            var head = "HTTP/1.1 \(http.statusCode) \(httpReason(http.statusCode))\r\n"
+            for (key, value) in headers { head += "\(key): \(value)\r\n" }
+            head += "Connection: close\r\n\r\n"
+            // Send the first bytes together with the headers. Some renderers
+            // close a GET if the first response contains only the headers.
+            var chunk = Data(head.utf8)
+            if !isHead && !rewrite {
+                // Wait for each write before pulling more data. A TV may request
+                // bytes=0- for a whole film, then close and seek immediately.
+                for try await byte in bytes {
+                    chunk.append(byte)
+                    if chunk.count >= (sentHeaders ? 65536 : 262144) {
+                        sentHeaders = true
+                        try await write(chunk, to: conn)
+                        chunk.removeAll(keepingCapacity: true)
+                    }
+                }
             }
-
-            sendResponse(status: http.statusCode,
-                         headers: filteredHeaders(from: http,
-                                                  overrideLength: overrideLength,
-                                                  overrideType: overrideType),
-                         body: outBody,
-                         on: conn)
+            if rewrite { chunk.append(body) }
+            if !chunk.isEmpty {
+                sentHeaders = true
+                try await write(chunk, to: conn)
+            }
+            conn.cancel()
         } catch {
-            sendStatus(502, on: conn)
+            if sentHeaders { conn.cancel() } else { sendStatus(502, on: conn) }
+        }
+    }
+
+    private func write(_ data: Data, to conn: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, completion: .contentProcessed { error in
+                if let error { continuation.resume(throwing: error) }
+                else { continuation.resume() }
+            })
         }
     }
 
     // MARK: - HLS manifest rewriting
 
     private func rewriteManifest(data: Data,
-                                 manifestURL: URL,
+                                 manifestURL: URL, origin: String,
                                  referer: String?,
                                  userAgent: String?) -> Data {
         guard let text = String(data: data, encoding: .utf8) else { return data }
@@ -238,19 +233,18 @@ final class VideoProxyServer: NSObject {
                     || trimmed.hasPrefix("#EXT-X-MEDIA")
                     || trimmed.hasPrefix("#EXT-X-I-FRAME-STREAM-INF") {
                     out.append(self.rewriteURIAttribute(in: line,
-                                                        baseURL: manifestURL,
+                                                        baseURL: manifestURL, origin: origin,
                                                         referer: referer,
                                                         userAgent: userAgent) + "\n")
                 } else {
                     out.append(line + "\n")
                 }
             } else if let resolved = URL(string: trimmed, relativeTo: manifestURL)?.absoluteURL {
-                let token = self.registerEntry(Entry(url: resolved,
+                let token = self.registerEntry(Entry(origin: origin, url: resolved,
                                                      referer: referer,
                                                      userAgent: userAgent))
-                let host = self.lanIP ?? "127.0.0.1"
                 let ext = resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension
-                out.append("http://\(host):\(self.port)/p/\(token)\(ext)\n")
+                out.append("\(origin)/p/\(token)\(ext)\n")
             } else {
                 out.append(line + "\n")
             }
@@ -259,7 +253,7 @@ final class VideoProxyServer: NSObject {
     }
 
     private func rewriteURIAttribute(in line: String,
-                                     baseURL: URL,
+                                     baseURL: URL, origin: String,
                                      referer: String?,
                                      userAgent: String?) -> String {
         guard let range = line.range(of: #"URI="[^"]+""#, options: .regularExpression) else {
@@ -270,10 +264,9 @@ final class VideoProxyServer: NSObject {
         guard let resolved = URL(string: inner, relativeTo: baseURL)?.absoluteURL else {
             return line
         }
-        let token = registerEntry(Entry(url: resolved, referer: referer, userAgent: userAgent))
-        let host = lanIP ?? "127.0.0.1"
+        let token = registerEntry(Entry(origin: origin, url: resolved, referer: referer, userAgent: userAgent))
         let ext = resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension
-        let replacement = "URI=\"http://\(host):\(port)/p/\(token)\(ext)\""
+        let replacement = "URI=\"\(origin)/p/\(token)\(ext)\""
         return line.replacingOccurrences(of: match, with: replacement)
     }
 
@@ -285,7 +278,7 @@ final class VideoProxyServer: NSObject {
         var out: [(String, String)] = []
         let drop: Set<String> = [
             "transfer-encoding", "connection", "keep-alive", "upgrade",
-            "te", "trailer", "proxy-authenticate", "proxy-authorization"
+            "set-cookie", "set-cookie2", "te", "trailer", "proxy-authenticate", "proxy-authorization"
         ]
         for (k, v) in resp.allHeaderFields {
             guard let key = k as? String, let val = v as? String else { continue }
@@ -305,21 +298,6 @@ final class VideoProxyServer: NSObject {
         conn.send(content: msg.data(using: .utf8), completion: .contentProcessed { _ in conn.cancel() })
     }
 
-    private func sendResponse(status: Int,
-                              headers: [(String, String)],
-                              body: Data,
-                              on conn: NWConnection) {
-        var head = "HTTP/1.1 \(status) \(httpReason(status))\r\n"
-        for (k, v) in headers { head.append("\(k): \(v)\r\n") }
-        if !headers.contains(where: { $0.0.lowercased() == "content-length" }) {
-            head.append("Content-Length: \(body.count)\r\n")
-        }
-        head.append("Connection: close\r\n\r\n")
-        var data = head.data(using: .utf8) ?? Data()
-        data.append(body)
-        conn.send(content: data, completion: .contentProcessed { _ in conn.cancel() })
-    }
-
     private func httpReason(_ code: Int) -> String {
         switch code {
         case 200: return "OK"
@@ -335,34 +313,30 @@ final class VideoProxyServer: NSObject {
 
     // MARK: - LAN IP discovery
 
-    private static func findLANIP() -> String? {
-        var address: String?
-        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
-        defer { freeifaddrs(ifaddrPtr) }
-
-        var ptr: UnsafeMutablePointer<ifaddrs>? = first
-        while let cur = ptr {
-            let ifa = cur.pointee
-            let family = ifa.ifa_addr.pointee.sa_family
-            if family == UInt8(AF_INET) {
-                let name = String(cString: ifa.ifa_name)
-                if name == "en0" || name == "en1" || name == "pdp_ip0" {
-                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    if getnameinfo(ifa.ifa_addr,
-                                   socklen_t(ifa.ifa_addr.pointee.sa_len),
-                                   &host, socklen_t(host.count),
-                                   nil, 0, NI_NUMERICHOST) == 0 {
-                        let ip = String(cString: host)
-                        if !ip.hasPrefix("127.") {
-                            address = ip
-                            break
-                        }
-                    }
-                }
-            }
-            ptr = ifa.ifa_next
+    // Never advertise a cellular address. Prefer the interface on the TV's subnet.
+    private static func findLANIP(receiver: String?) -> String? {
+        var target = in_addr()
+        let hasTarget = receiver.map { inet_pton(AF_INET, $0, &target) == 1 } ?? false
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, first != nil else { return nil }
+        defer { freeifaddrs(first) }
+        var cursor = first
+        var fallback: String?
+        while let node = cursor {
+            let item = node.pointee
+            cursor = item.ifa_next
+            guard String(cString: item.ifa_name).hasPrefix("en"),
+                  item.ifa_flags & UInt32(IFF_UP) != 0,
+                  let addr = item.ifa_addr, addr.pointee.sa_family == AF_INET,
+                  let mask = item.ifa_netmask else { continue }
+            var ip = UnsafeRawPointer(addr).load(as: sockaddr_in.self).sin_addr
+            let bits = UnsafeRawPointer(mask).load(as: sockaddr_in.self).sin_addr.s_addr
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &ip, &text, socklen_t(text.count)) != nil else { continue }
+            let host = String(cString: text)
+            if hasTarget && (ip.s_addr & bits) == (target.s_addr & bits) { return host }
+            if fallback == nil || String(cString: item.ifa_name) == "en0" { fallback = host }
         }
-        return address
+        return fallback
     }
 }

@@ -106,3 +106,6 @@
 "View history" = "View history";
 "What’s on today?" = "What’s on today?";
 "Your TV can’t play this video. Try another source." = "Your TV can’t play this video. Try another source.";
+"The TV timed out starting playback. Keep the app open and try again." = "The TV timed out starting playback. Keep the app open and try again.";
+"The TV timed out loading the video address. Check Wi-Fi and try again." = "The TV timed out loading the video address. Check Wi-Fi and try again.";
+"The TV couldn’t fetch this video (716). Enable relay in Playback settings and try again." = "The TV couldn’t fetch this video (716). Enable relay in Playback settings and try again.";
