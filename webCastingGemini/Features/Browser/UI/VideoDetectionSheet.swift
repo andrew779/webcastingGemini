@@ -18,6 +18,8 @@ struct VideoDetectionSheet: View {
     }
 
     var body: some View {
+        let featured = videos.featured
+        let extra = videos.count - featured.count
         VStack(spacing: 0) {
             PanelHeading(title: String(localized: "Cast"), close: onCancel).padding(.horizontal, 18).padding(.top, 14)
             ScrollView {
@@ -62,8 +64,8 @@ struct VideoDetectionSheet: View {
                     HStack {
                         Text(String(localized: "Videos on this page")).font(.headline)
                         Spacer()
-                        if videos.featured.count < videos.count {
-                            Button(showAll ? String(localized: "Hide short clips") : String(localized: "Show short clips (\(videos.count - videos.featured.count))")) {
+                        if extra > 0 {
+                            Button(showAll ? String(localized: "Hide others") : String(localized: "Other sources (\(extra))")) {
                                 showAll.toggle()
                             }.font(.footnote)
                         }
@@ -77,15 +79,25 @@ struct VideoDetectionSheet: View {
                             Button(String(localized: "Back to browser")) { onCancel() }.buttonStyle(.bordered)
                         }.padding(22).frame(maxWidth: .infinity).panel()
                     }
-                    ForEach(showAll ? videos : videos.featured) { video in
-                        let first = video.id == videos.featured.first?.id
+                    if !videos.isEmpty && featured.isEmpty && !showAll {
+                        Text(String(localized: "Only clips or possible ads found. Start the episode on the page or check Other sources."))
+                            .font(.subheadline).foregroundStyle(LiquidTheme.muted)
+                    }
+                    ForEach(showAll ? videos : featured) { video in
+                        let first = video.id == featured.first?.id
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Image(systemName: "film")
-                                Text([video.quality, video.metadata?.displayResolution, video.metadata?.displayDuration]
+                                Text([video.quality, video.metadata?.displayResolution, video.timeLabel]
                                     .compactMap { $0 }.joined(separator: "  ·  "))
                                     .font(.subheadline.monospacedDigit())
                             }.foregroundStyle(first ? LiquidTheme.mint : LiquidTheme.muted)
+                            HStack {
+                                if !video.episode.isEmpty && !video.likelyAd {
+                                    Text(video.episode).font(.headline).foregroundStyle(LiquidTheme.mint)
+                                }
+                                Text(video.sourceLabel).font(.caption).foregroundStyle(LiquidTheme.muted)
+                            }
                             Text(video.title).font(.headline).lineLimit(3)
                             if let host = video.url.host {
                                 Text(AppPages.isSampleMedia(video.url) ? String(localized: "Sample source") : host).font(.caption).foregroundStyle(LiquidTheme.muted).lineLimit(1)
@@ -108,6 +120,9 @@ struct VideoDetectionSheet: View {
                     }.font(.subheadline).padding(.vertical, 8)
                 }.padding(18)
             }
+        }
+        .onChange(of: videos.map(\.id)) { _, ids in
+            if let replacement, !ids.contains(replacement.id) { self.replacement = nil }
         }
         .sheet(isPresented: $devices) { CastingDevicePicker().preferredColorScheme(.dark) }
         .confirmationDialog(String(localized: "Replace the current video?"), isPresented: Binding(get: { replacement != nil },

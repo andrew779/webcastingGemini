@@ -186,7 +186,7 @@ struct LiquidBrowserView: View {
         if dlna.connectedDevice != nil { dlna.cast(video, relay: dlna.useRelay) }
         else { player.castVideo(video) }
         if let url = page ?? URL(string: browser.currentURLString), url.host != nil {
-            history.addToHistory(title: video.title, url: url)
+            history.addToHistory(title: video.displayTitle, url: url)
         }
         expanded = true
         panel = nil

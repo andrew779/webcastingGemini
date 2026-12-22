@@ -70,12 +70,29 @@ class BrowserViewModel: ObservableObject {
     // Called when navigation starts (from VC)
     private(set) var generation = UUID()
 
+    private(set) var currentEpisode = ""
+    private var probes: [UUID: Task<Void, Never>] = [:]
+
+    func changeEpisode(_ episode: String) {
+        generation = UUID()
+        probes.values.forEach { $0.cancel() }
+        probes.removeAll()
+        detectedVideos.removeAll()
+        currentEpisode = episode
+    }
+
+    func updateContext(title: String, episode: String) {
+        currentEpisode = episode
+        for i in detectedVideos.indices where detectedVideos[i].primary && !detectedVideos[i].superseded && !detectedVideos[i].likelyAd {
+            if !title.isEmpty { detectedVideos[i].title = title }
+            if detectedVideos[i].episode.isEmpty { detectedVideos[i].episode = episode }
+        }
+    }
+
     func didStartNavigation() {
         failure = nil
-        generation = UUID()
+        changeEpisode("")
         isLoading = true
-        // Clear detected videos from previous session/page
-        detectedVideos.removeAll()
     }
     
     // Called when navigation completes (from VC)
@@ -83,43 +100,49 @@ class BrowserViewModel: ObservableObject {
         // We previously saved history here, but now we only save when casting starts.
     }
     
-    func addDetectedVideo(_ video: DetectedVideo) {
+    func addDetectedVideo(_ incoming: DetectedVideo) {
+        var video = incoming
+        if video.primary && !video.likelyAd && video.episode.isEmpty { video.episode = currentEpisode }
+        if video.primary && !video.playerID.isEmpty && !video.likelyAd {
+            for i in detectedVideos.indices where detectedVideos[i].playerID == video.playerID && detectedVideos[i].url != video.url {
+                detectedVideos[i].superseded = true
+            }
+        }
         if let index = detectedVideos.firstIndex(where: { $0.url == video.url }) {
-            if video.primary && !detectedVideos[index].primary {
-                detectedVideos[index].primary = true
+            var existing = detectedVideos[index]
+            if video.primary || video.playing {
+                existing.primary = existing.primary || video.primary
+                existing.playing = video.playing
+                existing.superseded = false
+                existing.title = video.title
+                existing.playerID = video.playerID
+                if !video.episode.isEmpty { existing.episode = video.episode }
+                existing.observedDuration = video.observedDuration ?? existing.observedDuration
+                detectedVideos[index] = existing
                 resort()
             }
             return
         }
         detectedVideos.insert(video, at: 0)
         resort()
-        probeMetadata(for: video)
+        if !video.likelyAd && video.metadata == nil { probeMetadata(for: video) }
     }
 
     private func probeMetadata(for video: DetectedVideo) {
-        Task { [weak self] in
+        probes[video.id] = Task { [weak self] in
             let meta = await VideoProber.shared.probe(video)
-            await MainActor.run { self?.applyMetadata(meta, to: video.id) }
+            guard !Task.isCancelled, let self else { return }
+            probes[video.id] = nil
+            guard let i = detectedVideos.firstIndex(where: { $0.id == video.id }) else { return }
+            detectedVideos[i].metadata = meta
+            resort()
         }
-    }
-
-    private func applyMetadata(_ metadata: VideoMetadata, to id: UUID) {
-        guard let i = detectedVideos.firstIndex(where: { $0.id == id }) else { return }
-        var updated = detectedVideos[i]
-        updated.metadata = metadata
-        detectedVideos[i] = updated
-        resort()
     }
 
     private func resort() {
         detectedVideos.sort { a, b in
-            let da = a.metadata?.duration ?? -1
-            let db = b.metadata?.duration ?? -1
-            let shortA = da >= 0 && da < 60
-            let shortB = db >= 0 && db < 60
-            if shortA != shortB { return !shortA }
-            if a.primary != b.primary { return a.primary }
-            if da != db { return da > db }
+            if a.rank != b.rank { return a.rank > b.rank }
+            if a.duration != b.duration { return (a.duration ?? -1) > (b.duration ?? -1) }
             return a.isPreferred && !b.isPreferred
         }
     }

@@ -3,6 +3,7 @@ import SwiftUI
 struct CastingDevicePicker: View {
     @ObservedObject private var manager = CastingManager.shared
     @Environment(\.dismiss) private var dismiss
+    @State private var saved = DLNAService.shared.savedRenderer
     @State private var address = ""
     @State private var manualError: String?
     @State private var loading = false
@@ -17,12 +18,25 @@ struct CastingDevicePicker: View {
                 VStack(alignment: .leading, spacing: 16) {
                     Text(String(localized: "Turn on your TV and connect it to the same network as this device."))
                         .font(.subheadline).foregroundStyle(LiquidTheme.muted)
+                    if let name = saved?["name"] {
+                        HStack {
+                            Label(name, systemImage: "clock.arrow.circlepath").lineLimit(1)
+                            Spacer()
+                            Button(String(localized: "Forget TV")) {
+                                manager.stopScanning()
+                                DLNAService.shared.forgetRenderer()
+                                saved = nil
+                                address = ""
+                                manager.startScanning()
+                            }
+                        }.font(.footnote)
+                    }
                     if manager.discoveredDevices.isEmpty {
                         VStack(spacing: 12) {
-                            if delayed || manager.discoveryError != nil {
+                            if delayed || (saved == nil && manager.discoveryError != nil) {
                                 Image(systemName: "tv.slash").font(.largeTitle)
                                 Text(manager.discoveryError == nil ? String(localized: "No TVs found") : String(localized: "Can’t search for TVs")).font(.headline)
-                                Text(String(localized: "Check Local Network access and your TV’s DLNA settings, or connect with its device description URL."))
+                                Text(String(localized: "Automatic search may be unavailable. Connect manually once to save this TV. Check Local Network access if it does not appear next time."))
                                     .font(.footnote).foregroundStyle(LiquidTheme.muted).multilineTextAlignment(.center)
                                 Button(String(localized: "Search again")) {
                                     manager.stopScanning()
@@ -62,7 +76,7 @@ struct CastingDevicePicker: View {
                 }.padding(.horizontal, 20)
             }
         }.background(LiquidTheme.surface).tint(LiquidTheme.accent)
-        .onAppear { manager.startScanning() }
+        .onAppear { address = saved?["url"] ?? ""; manager.startScanning() }
         .task(id: delayed) {
             guard !delayed else { return }
             try? await Task.sleep(for: .seconds(7))

@@ -82,3 +82,21 @@ Mac Catalyst 实测《想你了》时长 01:47:57。AirPlay 由用户确认音�
 DLNA 发现曾间歇失败，最终通过原 App 标识发现电视。仅收到 PLAYING 不足以判定播放成功。先停止旧测试会话并加入 DIDL-Lite 元数据后，电视成功拉取 100 秒本地 MP4，随后酷播 HLS 直连成功。用户确认电视有音画并可跳转。协议测试请求 600 秒，首次回读为 594 秒，随后继续推进。
 
 最终在 Web Caster 窗口内选 Living room TV 和酷播正片，底部黑色控制条显示 01:47:57。实际拖动后电视回报 00:15:19，点击暂停后约 00:15:26，恢复后推进至 00:15:32。应用重连现有播放的逻辑通过模拟测试，真机重新接管未确认。未验证 iPhone、锁屏或长时间稳定性。
+
+## iPhone Build 6 验收与自动发现
+
+在 iPhone 上，[本地网络权限和 UDP 组播签名授权](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)分别生效。当前签名没有组播授权。手动连接会在本机保存最后一台电视的设备描述地址、标识和名称。重新打开选择器时通过 HTTP 请求设备描述，校验 UDN 和 AVTransport 后才展示。无 UDN 时使用原地址和名称匹配。含账号、密码、查询参数或片段的地址不保存。IP 或端口变更可能需要重新输入。忘记电视会删除保存记录。
+
+### 申请组播授权的英文草稿
+
+[Apple 申请流程](https://developer.apple.com/help/account/capabilities/capability-requests)要求 Account Holder 提交。用途说明如下。
+
+> WebCast Z lets users select a DLNA TV on their local network to play web video and control playback. While the user has the DLNA TV picker open, the app sends SSDP M-SEARCH requests to 239.255.255.250 on UDP port 1900 for MediaRenderer and AVTransport. It listens for unicast responses and checks the device description for AVTransport before listing a TV. Discovery stops when the picker closes. Many existing DLNA TVs use SSDP and do not advertise their renderer service through Bonjour. Without multicast, users need to enter the device description URL manually.
+
+获批后，在 App ID 和 iOS target 上启用 Multicast Networking，更新分发描述文件，检查导出包签名含 `com.apple.developer.networking.multicast`。在真机上忘记电视，确认同一 Wi-Fi 下首次打开选择器可发现设备，再测关闭选择器后搜索停止。
+
+### 回归检查
+
+* 运行 `node scripts/test-video-detector.js` 检查广告主机、播放事件和不刷新换集。Swift 单测覆盖选源、切集、保存与恢复设备、播放控制。
+* 在有局域网地址的 Mac 上运行 `python3 scripts/relay/test.py`。模拟源仅监听回环地址，中转服务会临时监听局域网。检查 HEAD、带 Range 的 HLS、无扩展名的子列表、相对分片、MP4 预检回退和 HTTP 403。
+* 真机先投样片，再投同一公开剧集。中转开启时保持前台，验证暂停、跳转、切集。若出现 716，记录提示阶段和 HTTP 状态，避免记录带令牌的视频地址。中转仍不转码。

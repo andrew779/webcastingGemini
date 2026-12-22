@@ -35,6 +35,7 @@ final class CastingManager: ObservableObject {
     func connect(to device: CastDevice) {
         guard !isCasting, !busy else { return }
         invalidate()
+        service.remember(device)
         connectedDevice = device
         connectedDevice?.state = .connected
         error = nil
@@ -82,7 +83,7 @@ final class CastingManager: ObservableObject {
         let replacing = isCasting
         CastManager.shared.stopCasting()
         reset()
-        title = video.title
+        title = video.displayTitle
         connectedDevice?.state = .connecting
         let mime = video.quality == "HLS" ? "application/vnd.apple.mpegurl" : (video.quality == "MP4" ? "video/mp4" : nil)
         let length = video.metadata?.duration.flatMap { (0..<8640000).contains($0) ? Int($0) : nil }
@@ -106,10 +107,12 @@ final class CastingManager: ObservableObject {
         error = nil
         operation = Task {
             var outgoing = command
+            var relayURL: URL?
             if let video = relayVideo, case .load(_, let title, let mime, let length) = command {
                 do {
                     let url = try await VideoProxyServer.shared.proxiedURL(for: video, receiver: device.host)
                     guard revision == token else { return }
+                    relayURL = url
                     outgoing = .load(url, title: title, mime: mime, duration: length)
                 } catch {
                     guard revision == token else { return }
@@ -146,7 +149,20 @@ final class CastingManager: ObservableObject {
                         } else {
                             self.error = String(localized: "The TV timed out loading the video address. Check Wi-Fi and try again.")
                         }
-                    } else if case DLNAError.fault("716") = error, relayVideo == nil {
+                    } else if case DLNAError.fault("716") = error, let relayURL {
+                        switch VideoProxyServer.shared.status(for: relayURL) {
+                        case .waiting:
+                            self.error = String(localized: "No request reached the relay (716). Check Wi-Fi and keep this app open.")
+                        case .http(let status):
+                            self.error = String(format: String(localized: "Video source returned HTTP %d (716). Reload the page and play the episode again."), status)
+                        case .failed:
+                            self.error = String(localized: "Relay could not read the video (716). Reload the page or try another source.")
+                        case .requested:
+                            self.error = String(localized: "TV contacted the relay but playback did not start (716). Try another source or AirPlay.")
+                        case .sent:
+                            self.error = String(localized: "Relay sent data but the TV could not play it (716). Try MP4 or AirPlay.")
+                        }
+                    } else if case DLNAError.fault("716") = error {
                         self.error = String(localized: "The TV couldn’t fetch this video (716). Enable relay in Playback settings and try again.")
                     }
                     reset()

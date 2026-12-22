@@ -122,7 +122,23 @@ final class DLNAService {
     private var pending = [URL: Task<Void, Never>]()
     private let session: URLSession
 
-    init(session: URLSession = URLSession(configuration: .ephemeral)) { self.session = session }
+    private let defaults: UserDefaults
+    private let savedKey = "dlna.lastRenderer"
+    var savedRenderer: [String:String]? { defaults.dictionary(forKey: savedKey) as? [String:String] }
+
+    init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard) {
+        self.session = session
+        self.defaults = defaults
+    }
+
+    func remember(_ device: CastDevice) {
+        guard let location = device.location, let url = URL(string: location),
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return }
+        defaults.set(["url":location, "id":device.id, "name":device.name], forKey: savedKey)
+    }
+
+    func forgetRenderer() { defaults.removeObject(forKey: savedKey) }
+
 
     func describe(_ url: URL) async throws -> CastDevice {
         guard ["http","https"].contains(url.scheme), let host = url.host else { throw DLNAError.invalidResponse }
@@ -175,6 +191,10 @@ final class DLNAService {
         guard discovery == nil else { return }
         discoveredDevices.removeAll()
         discoveryError = nil
+        // A direct description request works even when SSDP multicast is unavailable.
+        if let saved = savedRenderer, let address = saved["url"], let url = URL(string: address) {
+            discover(url, expectedID: saved["id"], expectedName: saved["name"])
+        }
         discovery = Task {
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { discoveryError = DLNAError.unavailable.localizedDescription; return }
@@ -226,11 +246,15 @@ final class DLNAService {
         return nil
     }
 
-    private func discover(_ url: URL) {
+    private func discover(_ url: URL, expectedID: String? = nil, expectedName: String? = nil) {
         guard pending[url] == nil, !discoveredDevices.contains(where: { $0.location == url.absoluteString }) else { return }
         pending[url] = Task {
             defer { if !Task.isCancelled { pending[url] = nil } }
             guard let device = try? await describe(url), !Task.isCancelled else { return }
+            if let expectedID {
+                guard device.id == expectedID else { return }
+                if expectedID == url.absoluteString && device.name != expectedName { return }
+            }
             discoveryError = nil
             discoveredDevices.removeAll { $0.id == device.id }
             discoveredDevices.append(device)

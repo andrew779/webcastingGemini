@@ -154,10 +154,26 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
 
     // MARK: - Video Detection
 
+    private struct Observation: Sendable {
+        let primary: Bool
+        let player: String
+        let playing: Bool
+        let ad: Bool
+        let episode: String
+        let duration: Double?
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "videoHandler", let body = message.body as? [String: Any] else { return }
 
         let kind = (body["kind"] as? String) ?? "video"
+        let episode = String((body["episode"] as? String ?? "").prefix(40))
+        if kind == "context" || kind == "route" {
+            guard message.frameInfo.isMainFrame else { return }
+            if kind == "route" { viewModel?.changeEpisode(episode) }
+            else { viewModel?.updateContext(title: body["title"] as? String ?? "", episode: episode) }
+            return
+        }
         switch kind {
         #if DEBUG
         case "log":
@@ -173,7 +189,14 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
         default:
             guard kind == "video" else { return }
             guard let urlString = body["url"] as? String, let url = URL(string: urlString) else { return }
-            let title = (body["title"] as? String) ?? ""
+            let title = message.frameInfo.isMainFrame ? (body["title"] as? String ?? "") : (webView.title ?? "")
+            let duration = body["duration"] as? Double
+            let observation = Observation(primary: body["primary"] as? Bool ?? false,
+                                          player: String((body["player"] as? String ?? "").prefix(64)),
+                                          playing: body["playing"] as? Bool ?? false,
+                                          ad: body["ad"] as? Bool ?? false,
+                                          episode: episode,
+                                          duration: duration.flatMap { (0...8640000).contains($0) && $0 > 0 ? $0 : nil })
             let pageURL = (body["pageUrl"] as? String) ?? webView.url?.absoluteString
             let userAgent = (body["userAgent"] as? String) ?? cachedUserAgent
             let mime = (body["mime"] as? String) ?? ""
@@ -181,16 +204,16 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                             pageTitle: title,
                             referer: pageURL,
                             userAgent: userAgent,
-                            mimeHint: mime, primary: body["primary"] as? Bool ?? false)
+                            mimeHint: mime, observation: observation)
         }
     }
 
-    func verifyAndNotify(url: URL,
+    private func verifyAndNotify(url: URL,
                          pageTitle: String,
                          referer: String?,
                          userAgent: String?,
-                         mimeHint: String, primary: Bool) {
-        guard ["https", "http"].contains(url.scheme), url.host != nil,
+                         mimeHint: String, observation: Observation) {
+        guard ["https", "http"].contains(url.scheme), url.host != nil, !DetectedVideo.blocked(url),
               !["m4s","ts","vtt","aac","json"].contains(url.pathExtension.lowercased()) else { return }
         let generation = viewModel?.generation
         // Optimization: If it looks like HLS/MP4 (or the page already told us the MIME),
@@ -204,7 +227,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             || mimeHint.lowercased().contains("dash")
             || mimeHint.lowercased().hasPrefix("video/")
         if trustedExt || trustedMime {
-            self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: mimeHint, primary: primary, generation: generation)
+            self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: mimeHint, observation: observation, generation: generation)
             return
         }
 
@@ -222,7 +245,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             let contentType = (httpResponse.allHeaderFields["Content-Type"] as? String ?? "").lowercased()
 
             if contentType.contains("video") || contentType.contains("mpegurl") || contentType.contains("dash+xml") {
-                self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: contentType, primary: primary, generation: generation)
+                self.notify(validUrl: url, pageTitle: pageTitle, referer: referer, userAgent: userAgent, contentType: contentType, observation: observation, generation: generation)
             }
         }.resume()
     }
@@ -231,7 +254,7 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                         pageTitle: String,
                         referer: String?,
                         userAgent: String?,
-                        contentType: String, primary: Bool, generation: UUID?) {
+                        contentType: String, observation: Observation, generation: UUID?) {
         DispatchQueue.main.async {
             guard self.viewModel?.generation == generation else { return }
             let resolvedTitle: String = {
@@ -253,7 +276,12 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
                 referer: referer,
                 userAgent: userAgent
             )
-            video.primary = primary
+            video.primary = observation.primary
+            video.playing = observation.playing
+            video.playerID = observation.player
+            video.episode = observation.episode
+            video.likelyAd = observation.ad
+            video.observedDuration = observation.duration
             self.viewModel?.addDetectedVideo(video)
         }
     }

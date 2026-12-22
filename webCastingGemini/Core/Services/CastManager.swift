@@ -53,7 +53,7 @@ class CastManager: NSObject, ObservableObject {
 
     private func startPlayer(_ video: DetectedVideo, _ playbackURL: URL) {
         self.currentVideoURL = playbackURL
-        title = video.title.isEmpty ? String(localized: "Now playing") : video.title
+        title = video.displayTitle.isEmpty ? String(localized: "Now playing") : video.displayTitle
 
         // Ensure Audio Session is set
         do {
@@ -80,7 +80,7 @@ class CastManager: NSObject, ObservableObject {
         waiting = true
         self.isCasting = true
 
-        self.updateNowPlayingInfo(title: video.title.isEmpty ? String(localized: "Now playing") : video.title, url: playbackURL)
+        self.updateNowPlayingInfo(title: video.displayTitle.isEmpty ? String(localized: "Now playing") : video.displayTitle, url: playbackURL)
         thisStartTimer()
     }
 

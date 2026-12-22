@@ -6,7 +6,25 @@ import Darwin
 nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     static let shared = VideoProxyServer()
 
+    enum Status { case waiting, requested, failed, http(Int), sent }
+    final class Report: @unchecked Sendable {
+        private let lock = NSLock()
+        private var status = Status.waiting
+        var value: Status { lock.withLock { status } }
+        func record(_ next: Status) {
+            lock.withLock {
+                if case .requested = next, case .sent = status { return }
+                status = next
+            }
+        }
+    }
+    func status(for url: URL) -> Status {
+        entry(for: url.deletingPathExtension().lastPathComponent)?.report.value ?? .waiting
+    }
+
     struct Entry {
+        let report: Report
+        let playlist: Bool
         let origin: String
         let url: URL
         let referer: String?
@@ -54,8 +72,9 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
             if let port {
                 guard let host = Self.findLANIP(receiver: receiver) else { break }
                 let origin = "http://\(host):\(port)"
-                let token = registerEntry(Entry(origin: origin, url: video.url, referer: video.referer, userAgent: video.userAgent))
-                let ext = video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension
+                let hls = video.quality == "HLS" || video.url.pathExtension.lowercased() == "m3u8"
+                let token = registerEntry(Entry(report: Report(), playlist: hls, origin: origin, url: video.url, referer: video.referer, userAgent: video.userAgent))
+                let ext = hls ? ".m3u8" : (video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension)
                 if let url = URL(string: "\(origin)/p/\(token)\(ext)") { return url }
                 break
             }
@@ -138,6 +157,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
             sendStatus(404, on: conn); return
         }
         guard ["GET", "HEAD"].contains(request.method) else { sendStatus(405, on: conn); return }
+        entry.report.record(.requested)
         let isHead = request.method == "HEAD"
         Task.detached { [weak self] in
             await self?.proxy(entry: entry, clientHeaders: request.headers, conn: conn, isHead: isHead)
@@ -146,34 +166,55 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
 
     private func proxy(entry: Entry, clientHeaders: [String: String], conn: NWConnection, isHead: Bool) async {
         var req = URLRequest(url: entry.url)
-        req.httpMethod = isHead ? "HEAD" : "GET"
+        req.httpMethod = isHead && !entry.playlist ? "HEAD" : "GET"
         if let r = entry.referer, !r.isEmpty { req.setValue(r, forHTTPHeaderField: "Referer") }
         if let ua = entry.userAgent, !ua.isEmpty { req.setValue(ua, forHTTPHeaderField: "User-Agent") }
         // Forward Range so AVPlayer / Range-aware DLNA receivers can seek.
-        if let range = clientHeaders["range"] { req.setValue(range, forHTTPHeaderField: "Range") }
+        if !entry.playlist, let range = clientHeaders["range"] { req.setValue(range, forHTTPHeaderField: "Range") }
         req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.timeoutInterval = 30
 
         var sentHeaders = false
         do {
-            let (bytes, response) = try await upstream.bytes(for: req)
+            var (bytes, response) = try await upstream.bytes(for: req)
             defer { bytes.task.cancel() }
-            guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            guard var http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+            let playlist = entry.playlist || http.mimeType?.lowercased().contains("mpegurl") == true
+            let probe = !playlist && isHead && [400,403,405,501].contains(http.statusCode)
+            // The receiver must see the length of the rewritten playlist, even on HEAD.
+            // A byte-range GET also lets us probe media on CDNs that reject HEAD.
+            if probe || (playlist && (req.httpMethod == "HEAD" || req.value(forHTTPHeaderField: "Range") != nil)) {
+                bytes.task.cancel()
+                req.httpMethod = "GET"
+                req.setValue(probe ? "bytes=0-0" : nil, forHTTPHeaderField: "Range")
+                (bytes, response) = try await upstream.bytes(for: req)
+                guard let retry = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                http = retry
+            }
             let type = http.mimeType?.lowercased() ?? ""
-            let playlist = type.contains("mpegurl") || entry.url.pathExtension.lowercased() == "m3u8"
-            let rewrite = playlist && !isHead && http.statusCode == 200
+            if !(200...299).contains(http.statusCode) { entry.report.record(.http(http.statusCode)) }
+            let rewrite = playlist && http.statusCode == 200
             var body = Data()
             if rewrite {
                 for try await byte in bytes {
                     guard body.count < 8 * 1024 * 1024 else { throw URLError(.dataLengthExceedsMaximum) }
                     body.append(byte)
                 }
+                guard body.starts(with: "#EXTM3U".utf8), String(data: body, encoding: .utf8) != nil else {
+                    throw URLError(.cannotDecodeContentData)
+                }
                 body = rewriteManifest(data: body, manifestURL: http.url ?? entry.url,
-                                       origin: entry.origin, referer: entry.referer, userAgent: entry.userAgent)
+                                       origin: entry.origin, referer: entry.referer, userAgent: entry.userAgent, report: entry.report)
             }
-            let headers = filteredHeaders(from: http, overrideLength: rewrite ? body.count : nil,
-                                          overrideType: playlist && type.isEmpty ? "application/vnd.apple.mpegurl" : nil)
-            var head = "HTTP/1.1 \(http.statusCode) \(httpReason(http.statusCode))\r\n"
+            let total = probe && http.statusCode == 206
+                ? http.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) } : nil
+            let mp4 = entry.url.pathExtension.lowercased() == "mp4" && (type.isEmpty || type == "application/octet-stream")
+            var headers = filteredHeaders(from: http, overrideLength: rewrite ? body.count : total,
+                                          overrideType: rewrite ? "application/vnd.apple.mpegurl" : (mp4 ? "video/mp4" : nil))
+            if total != nil || rewrite { headers.removeAll { $0.0.lowercased() == "content-range" } }
+            if rewrite { headers.removeAll { ["accept-ranges", "etag", "content-encoding", "content-md5"].contains($0.0.lowercased()) } }
+            let code = total == nil ? http.statusCode : 200
+            var head = "HTTP/1.1 \(code) \(httpReason(code))\r\n"
             for (key, value) in headers { head += "\(key): \(value)\r\n" }
             head += "Connection: close\r\n\r\n"
             // Send the first bytes together with the headers. Some renderers
@@ -187,17 +228,20 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
                     if chunk.count >= (sentHeaders ? 65536 : 262144) {
                         sentHeaders = true
                         try await write(chunk, to: conn)
+                        if (200...299).contains(code) { entry.report.record(.sent) }
                         chunk.removeAll(keepingCapacity: true)
                     }
                 }
             }
-            if rewrite { chunk.append(body) }
+            if rewrite && !isHead { chunk.append(body) }
             if !chunk.isEmpty {
                 sentHeaders = true
                 try await write(chunk, to: conn)
             }
+            if !isHead && (200...299).contains(code) { entry.report.record(.sent) }
             conn.cancel()
         } catch {
+            if !sentHeaders { entry.report.record(.failed) }
             if sentHeaders { conn.cancel() } else { sendStatus(502, on: conn) }
         }
     }
@@ -216,9 +260,10 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     private func rewriteManifest(data: Data,
                                  manifestURL: URL, origin: String,
                                  referer: String?,
-                                 userAgent: String?) -> Data {
+                                 userAgent: String?, report: Report) -> Data {
         guard let text = String(data: data, encoding: .utf8) else { return data }
         var out = ""
+        var variant = false
         text.enumerateLines { [weak self] line, _ in
             guard let self = self else { out.append(line + "\n"); return }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -227,6 +272,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
                 return
             }
             if trimmed.hasPrefix("#") {
+                if trimmed.hasPrefix("#EXT-X-STREAM-INF:") { variant = true }
                 if trimmed.hasPrefix("#EXT-X-KEY")
                     || trimmed.hasPrefix("#EXT-X-MAP")
                     || trimmed.hasPrefix("#EXT-X-SESSION-KEY")
@@ -235,15 +281,17 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
                     out.append(self.rewriteURIAttribute(in: line,
                                                         baseURL: manifestURL, origin: origin,
                                                         referer: referer,
-                                                        userAgent: userAgent) + "\n")
+                                                        userAgent: userAgent, report: report) + "\n")
                 } else {
                     out.append(line + "\n")
                 }
             } else if let resolved = URL(string: trimmed, relativeTo: manifestURL)?.absoluteURL {
-                let token = self.registerEntry(Entry(origin: origin, url: resolved,
+                let playlist = variant || resolved.pathExtension.lowercased() == "m3u8"
+                variant = false
+                let token = self.registerEntry(Entry(report: report, playlist: playlist, origin: origin, url: resolved,
                                                      referer: referer,
                                                      userAgent: userAgent))
-                let ext = resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension
+                let ext = playlist ? ".m3u8" : (resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension)
                 out.append("\(origin)/p/\(token)\(ext)\n")
             } else {
                 out.append(line + "\n")
@@ -255,7 +303,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     private func rewriteURIAttribute(in line: String,
                                      baseURL: URL, origin: String,
                                      referer: String?,
-                                     userAgent: String?) -> String {
+                                     userAgent: String?, report: Report) -> String {
         guard let range = line.range(of: #"URI="[^"]+""#, options: .regularExpression) else {
             return line
         }
@@ -264,8 +312,9 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         guard let resolved = URL(string: inner, relativeTo: baseURL)?.absoluteURL else {
             return line
         }
-        let token = registerEntry(Entry(origin: origin, url: resolved, referer: referer, userAgent: userAgent))
-        let ext = resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension
+        let playlist = line.contains("#EXT-X-MEDIA:") || line.contains("#EXT-X-I-FRAME-STREAM-INF:") || resolved.pathExtension.lowercased() == "m3u8"
+        let token = registerEntry(Entry(report: report, playlist: playlist, origin: origin, url: resolved, referer: referer, userAgent: userAgent))
+        let ext = playlist ? ".m3u8" : (resolved.pathExtension.isEmpty ? "" : "." + resolved.pathExtension)
         let replacement = "URI=\"\(origin)/p/\(token)\(ext)\""
         return line.replacingOccurrences(of: match, with: replacement)
     }

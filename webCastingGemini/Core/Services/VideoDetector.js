@@ -58,15 +58,19 @@
         "i"
     );
 
+    function blockedHost(url) {
+        try { return new URL(url, document.baseURI).hostname.toLowerCase().replace(/\.$/, "") === "s1-a1.global-cdn.me"; }
+        catch (_) { return false; }
+    }
     function isSurfaceMedia(url) {
         if (!url || typeof url !== "string") return false;
-        if (BLACKLIST_RE.test(url)) return false;
+        if (BLACKLIST_RE.test(url) || blockedHost(url)) return false;
         return SURFACE_RE.test(url);
     }
 
     function isAnyMediaHint(url) {
         if (!url || typeof url !== "string") return false;
-        if (BLACKLIST_RE.test(url)) return false;
+        if (BLACKLIST_RE.test(url) || blockedHost(url)) return false;
         return SURFACE_RE.test(url) || SEGMENT_RE.test(url);
     }
 
@@ -75,13 +79,87 @@
     function rememberRequest(url) {
         if (!url || typeof url !== "string") return;
         if (url.startsWith("blob:") || url.startsWith("data:")) return;
-        if (BLACKLIST_RE.test(url)) return;
+        if (BLACKLIST_RE.test(url) || blockedHost(url)) return;
         if (recentRequests.indexOf(url) !== -1) return;
         recentRequests.unshift(url);
         if (recentRequests.length > 40) recentRequests.length = 40;
     }
 
-    var seenUrls = {};
+    // Keep episode evidence local to the selected player, never to every
+    // network request (ads and preloaded episodes share the same document).
+    var seenUrls = Object.create(null);
+    var players = new WeakMap();
+    var frameID = Math.random().toString(36).slice(2);
+    var serial = 0;
+    var route = location.href;
+    var previousSources = new Set();
+    var selected = "";
+    var clicked = "";
+    var lastContext = "";
+    var episodePattern = /第\s*[0-9零〇一二三四五六七八九十百两]+\s*[集话話期回]|\bS\d{1,2}\s*E\d{1,4}\b|\b(?:episode|ep|e)[\s._:#-]*\d{1,4}\b/i;
+    function episode(text, allowNumber) {
+        text = String(text || "").trim().slice(0, 200);
+        var match = text.match(episodePattern);
+        if (match) return match[0];
+        return allowNumber && /^\d{1,3}$/.test(text) ? "EP " + text : "";
+    }
+    function episodeOf(node) {
+        if (!node) return "";
+        var list = node.closest('[class*="episode" i],[class*="playlist" i],[class*="play-list" i],[class*="anthology" i],[data-episode]');
+        return episode(node.getAttribute("data-episode"), true) ||
+            episode(node.getAttribute("aria-label") || node.title, !!list) ||
+            episode(node.textContent, !!list || /\/play\//i.test(node.getAttribute("href") || ""));
+    }
+    function selection() {
+        var nodes = document.querySelectorAll('[aria-current="page"],[aria-selected="true"],[data-episode].active,.active,.selected,.current,[class*="episode" i] [class*="active" i]');
+        for (var i = 0; i < Math.min(nodes.length, 80); i++) {
+            if ((nodes[i].textContent || "").length > 80) continue;
+            var label = episodeOf(nodes[i]);
+            if (label) return label;
+        }
+        return episode(document.title) || episode((document.querySelector("h1") || {}).textContent);
+    }
+    function changeEpisode(next) {
+        previousSources = new Set(Object.keys(seenUrls));
+        seenUrls = Object.create(null);
+        recentRequests.length = 0;
+        selected = next;
+        route = location.href;
+        if (window === window.top) post({kind:"route", pageUrl:route, episode:next});
+    }
+    function updateContext() {
+        var next = selection();
+        if (location.href !== route) {
+            if (clicked && clicked === selected) route = location.href;
+            else changeEpisode(clicked || next);
+        } else if (next && selected && next !== selected && !clicked) {
+            changeEpisode(next);
+        } else if (next && (!clicked || next === clicked)) {
+            selected = next;
+            clicked = "";
+        }
+        var context = document.title + "|" + selected;
+        if (window === window.top && lastContext !== context) {
+            lastContext = context;
+            post({kind:"context", pageUrl:route, title:document.title, episode:selected});
+        }
+    }
+    document.addEventListener("click", function (e) {
+        var node = e.target.closest && e.target.closest("a,button,[role=button],[data-episode],li");
+        var label = episodeOf(node);
+        if (!label || label === selected) return;
+        clicked = label;
+        changeEpisode(label);
+        setTimeout(function () { if (clicked === label) clicked = ""; }, 3000);
+    }, true);
+    window.addEventListener("popstate", updateContext);
+    window.addEventListener("hashchange", updateContext);
+    setInterval(updateContext, 800);
+
+
+    function decodeURIPath(path) {
+        try { return decodeURIComponent(path); } catch (_) { return path; }
+    }
     function notifyVideoFound(src, type, mime, element) {
         if (!src || typeof src !== "string") return;
         try {
@@ -95,15 +173,37 @@
             if (rect.width <= 2 && rect.height <= 2 && element.paused) return;
             primary = rect.width >= 180 && rect.height >= 100;
         }
-        if (BLACKLIST_RE.test(src)) return;
+        if (BLACKLIST_RE.test(src) || blockedHost(src)) return;
 
-        // De-dupe within this page lifetime
-        var key = src + "|" + (mime || "");
-        if (seenUrls[key] >= (primary ? 2 : 1)) return;
-        seenUrls[key] = primary ? 2 : 1;
+        if (primary || location.href !== route) updateContext();
+        if (previousSources.has(src)) {
+            if (type !== "src.changed" && type !== "video.playing" && type !== "video.loadstart") return;
+            previousSources.delete(src);
+        }
+        var player = "";
+        var playing = false;
+        var duration = 0;
+        if (element) {
+            if (!players.has(element)) players.set(element, frameID + "-" + (++serial));
+            player = players.get(element);
+            var current = (element.currentSrc || element.src) === src;
+            primary = primary && current;
+            playing = current && !element.paused && !element.ended;
+            if (current && Number.isFinite(element.duration)) duration = element.duration;
+        }
+        var ad = /(?:^|[._/-])(?:ads?|preroll|midroll|postroll|vast|advert|promo|trailer|empty[0-9]*)(?:[._/-]|$)/i.test(parsed.hostname + parsed.pathname);
+        var label = episode(decodeURIPath(parsed.pathname));
+        if (primary && !ad) {
+            label = label || episode(element.title) || selected;
+        }
+        var score = (primary ? 4 : 0) + (playing ? 2 : 0) + (duration ? 1 : 0);
+        var last = seenUrls[src];
+        if (last && last.score >= score && !(primary && label && last.label !== label)) return;
+        seenUrls[src] = {score:score, label:label};
 
         post({
-            kind: "video", primary: primary,
+            kind: "video", primary: primary, playing: playing, duration: duration,
+            player: player, episode: label, ad: ad,
             url: src,
             type: type || "unknown",
             mime: mime || "",
@@ -120,7 +220,7 @@
         if (!node || node.__vdAttached) return;
         node.__vdAttached = true;
 
-        ["play", "loadedmetadata", "loadstart", "canplay"].forEach(function (ev) {
+        ["play", "playing", "durationchange", "loadedmetadata", "loadstart", "canplay"].forEach(function (ev) {
             node.addEventListener(ev, function () {
                 var src = this.currentSrc || this.src;
                 if (src) notifyVideoFound(src, "video." + ev, "", this);
@@ -134,7 +234,7 @@
             attachListeners(videos[i]);
             var v = videos[i];
             if (v.src) notifyVideoFound(v.src, "video.scan", "", v);
-            if (v.currentSrc) notifyVideoFound(v.currentSrc, "video.currentSrc", "", v);
+            if (v.currentSrc && (!v.src || v.currentSrc === v.src)) notifyVideoFound(v.currentSrc, "video.currentSrc", "", v);
             var sources = v.getElementsByTagName("source");
             for (var j = 0; j < sources.length; j++) {
                 if (sources[j].src) notifyVideoFound(sources[j].src, "video.source", "", v);

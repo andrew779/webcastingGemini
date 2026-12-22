@@ -90,12 +90,22 @@ struct CastingTests {
     @Test func playback() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Renderer.self]
-        let service = DLNAService(session: URLSession(configuration: config))
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let service = DLNAService(session: URLSession(configuration: config), defaults: defaults)
         let tv = try await service.describe(URL(string: "http://tv.test/desc.xml")!)
         #expect(tv.name == "Living & Dining")
         #expect(tv.controlURL == "http://tv.test:1234/upnp/control")
         let manager = CastingManager(service: service)
         manager.connect(to: tv)
+        let reopened = DLNAService(session: URLSession(configuration: config), defaults: defaults)
+        #expect(reopened.savedRenderer?["id"] == tv.id)
+        reopened.startDiscovery()
+        defer { reopened.stopDiscovery() }
+        try await waitFor { reopened.discoveredDevices.first?.id == tv.id }
+        reopened.forgetRenderer()
+        #expect(service.savedRenderer == nil)
         manager.cast(DetectedVideo(title: "Movie", url: URL(string: "https://test.example/movie.mp4")!, quality: "MP4", isPreferred: false))
         try await waitFor { manager.isPlaying && manager.canSeek }
         #expect(manager.duration == 6300 && manager.position == 83)
@@ -140,15 +150,42 @@ struct BrowserPresentationTests {
         #expect(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == "电影 A+B & 预告")
     }
 
-    @Test func featuredVideosPreserveShortAndUnknownSources() {
+    @Test func featureOneVideoAndKeepClipsInOtherSources() {
         var clip = DetectedVideo(title: "Clip", url: URL(string: "https://example.org/clip.mp4")!, quality: "MP4", isPreferred: false)
         var movie = DetectedVideo(title: "Movie", url: URL(string: "https://example.org/movie.m3u8")!, quality: "HLS", isPreferred: true)
         clip.metadata = VideoMetadata(duration: 1)
-        #expect([clip].featured == [clip])
-        #expect([movie, clip].featured.count == 2)
+        #expect([clip].featured.isEmpty)
+        #expect([movie, clip].featured == [movie])
         movie.metadata = VideoMetadata(duration: 6477)
         #expect([movie, clip].featured == [movie])
         clip.primary = true
-        #expect([movie, clip].featured.count == 2)
+        #expect([movie, clip].featured == [movie])
+    }
+
+    @Test func episodeSwitchAndPlayerReplacement() {
+        let vm = BrowserViewModel()
+        vm.changeEpisode("EP 3")
+        var source = DetectedVideo(title: "Show", url: URL(string: "https://example.org/a.mp4")!, quality: "MP4", isPreferred: true, metadata: VideoMetadata(duration: 1500))
+        source.playerID = "player"
+        source.primary = true
+        source.playing = true
+        vm.addDetectedVideo(source)
+        #expect(vm.detectedVideos.featured.first?.displayTitle == "EP 3 · Show")
+        source = DetectedVideo(title: "Show", url: URL(string: "https://example.org/b.mp4")!, quality: "MP4", isPreferred: true, metadata: VideoMetadata(duration: 1500))
+        source.primary = true
+        source.playerID = "player"
+        vm.addDetectedVideo(source)
+        #expect(vm.detectedVideos.first(where: { $0.url != source.url })?.superseded == true)
+        let previous = vm.generation
+        vm.changeEpisode("EP 4")
+        #expect(vm.detectedVideos.isEmpty && previous != vm.generation)
+        source.likelyAd = true
+        vm.addDetectedVideo(source)
+        #expect(vm.detectedVideos.featured.isEmpty)
+    }
+
+    @Test func adHostMatchIsExact() {
+        #expect(DetectedVideo.blocked(URL(string:"https://S1-A1.global-cdn.me./ad.mp4")!))
+        #expect(!DetectedVideo.blocked(URL(string:"https://s1-a2.global-cdn.me/movie.mp4")!))
     }
 }
