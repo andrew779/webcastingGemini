@@ -137,6 +137,83 @@ struct CastingTests {
     }
 }
 
+/// Answers with a device description on chosen ports and refuses all others.
+private final class Ports: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    /// Description by "host:port". A host listed under "off" never answers.
+    nonisolated(unsafe) private static var devices = [String: (id: String?, name: String)]()
+    nonisolated(unsafe) private static var asked = [String: Int]()
+    static func serve(_ id: String?, _ name: String, at address: String) { lock.withLock { devices[address] = (id, name) } }
+    static func requests(to host: String) -> Int { lock.withLock { asked[host] ?? 0 } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!, host = url.host!
+        let device = Self.lock.withLock {
+            Self.asked[host, default: 0] += 1
+            return Self.devices["\(host):\(url.port ?? 80)"]
+        }
+        guard let device else {
+            client?.urlProtocol(self, didFailWithError: URLError(host.hasPrefix("off") ? .timedOut : .cannotConnectToHost))
+            return
+        }
+        let udn = device.id.map { "<UDN>\($0)</UDN>" } ?? ""
+        let xml = "<root><device><friendlyName>\(device.name)</friendlyName>\(udn)<serviceList><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/control</controlURL></service></serviceList></device></root>"
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(xml.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+final class SavedTVTests {
+    private let suite = UUID().uuidString
+    deinit { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+    private func service(saved id: String, name: String = "TV", at address: String) -> DLNAService {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Ports.self]
+        let service = DLNAService(session: URLSession(configuration: config), defaults: UserDefaults(suiteName: suite)!)
+        service.remember(CastDevice(uuid: id, name: name, modelName: "", host: "", port: 80, type: .dlna, location: address, controlURL: nil))
+        return service
+    }
+
+    // LG webOS serves its description on another port after a restart.
+    @Test func savedTVIsFoundOnItsNewPort() async throws {
+        Ports.serve("uuid:neighbour", "TV", at: "moved.test:1500")
+        Ports.serve("uuid:mine", "TV", at: "moved.test:1473")
+        let service = service(saved: "uuid:mine", at: "http://moved.test:1519/")
+        let tv = try await service.locateSaved()
+        #expect(tv.id == "uuid:mine" && tv.controlURL == "http://moved.test:1473/control")
+        service.remember(tv)
+        #expect(service.savedRenderer?["url"] == "http://moved.test:1473/")
+    }
+
+    @Test func savedTVWithoutAnIdentifierIsMatchedByName() async throws {
+        Ports.serve(nil, "Kitchen", at: "unnamed.test:1500")
+        Ports.serve(nil, "Bedroom", at: "unnamed.test:1473")
+        let service = service(saved: "http://unnamed.test:1519/", name: "Bedroom", at: "http://unnamed.test:1519/")
+        #expect(try await service.locateSaved().name == "Bedroom")
+    }
+
+    @Test func tvThatIsOffIsReportedWithoutSearching() async throws {
+        let service = service(saved: "uuid:mine", at: "http://off.test:1519/")
+        await #expect(throws: (any Error).self) { try await service.locateSaved() }
+        #expect(Ports.requests(to: "off.test") == 1)
+    }
+
+    @Test func addressWithoutAPortIsEnough() async throws {
+        #expect(DLNAService.address(" 10.0.0.9 ")?.absoluteString == "http://10.0.0.9")
+        #expect(DLNAService.address("http://10.0.0.9:80/a.xml")?.absoluteString == "http://10.0.0.9:80/a.xml")
+        #expect(DLNAService.address("ftp://10.0.0.9") == nil && DLNAService.address("") == nil)
+        Ports.serve("uuid:mine", "TV", at: "bare.test:1473")
+        let service = service(saved: "uuid:unused", at: "http://bare.test:1/")
+        #expect(try await service.locate(URL(string: "http://bare.test")!).id == "uuid:mine")
+    }
+}
+
 /// A scriptable TV and video source. Every test uses its own host names, so the
 /// shared table never mixes sessions.
 private final class FakeNetwork: URLProtocol, @unchecked Sendable {

@@ -140,10 +140,65 @@ final class DLNAService {
 
     func forgetRenderer() { defaults.removeObject(forKey: savedKey) }
 
+    /// Accepts a bare IP address as well as a full description URL.
+    static func address(_ text: String) -> URL? {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text.contains("://") ? text : "http://" + text),
+              ["http", "https"].contains(url.scheme), url.host?.isEmpty == false else { return nil }
+        return url
+    }
 
-    func describe(_ url: URL) async throws -> CastDevice {
+    /// A TV without an identifier was saved under its address, which can change.
+    private static func matches(_ device: CastDevice, saved: [String:String]) -> Bool {
+        guard let id = saved["id"], id != saved["url"] else { return device.name == saved["name"] }
+        return device.id == id
+    }
+
+    func locateSaved() async throws -> CastDevice {
+        guard let saved = savedRenderer, let url = saved["url"].flatMap(URL.init(string:)) else { throw DLNAError.invalidResponse }
+        return try await locate(url) { Self.matches($0, saved: saved) }
+    }
+
+    /// Finds the TV at `url` even if it has moved to another port, as LG webOS
+    /// does after a restart. Only that TV is asked, so this also works where
+    /// multicast search is unavailable.
+    func locate(_ url: URL, where matches: @escaping (CastDevice) -> Bool = { _ in true }) async throws -> CastDevice {
+        do {
+            let device = try await describe(url)
+            if matches(device) { return device }
+        } catch let error as URLError where error.code != .cannotConnectToHost {
+            // Nothing answers there: the TV is off, or access was denied.
+            throw error
+        } catch {}
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { throw DLNAError.invalidResponse }
+        let old = url.port ?? 1024
+        let range = (1024..<2048).contains(old) ? 1024..<2048 : max(1, old - 64)..<min(65536, old + 65)
+        var ports = range.filter { $0 != url.port }.sorted { abs($0 - old) < abs($1 - old) }.makeIterator()
+        let deadline = ContinuousClock.now + .seconds(12)
+        return try await withThrowingTaskGroup(of: CastDevice?.self) { group in
+            defer { group.cancelAll() }
+            func candidate() -> URL? {
+                parts.port = ports.next()
+                return parts.port == nil ? nil : parts.url
+            }
+            for _ in 0..<24 {
+                guard let next = candidate() else { break }
+                group.addTask { try? await self.describe(next, timeout: 2) }
+            }
+            while let result = try await group.next() {
+                if let device = result, matches(device) { return device }
+                guard !Task.isCancelled, ContinuousClock.now < deadline else { break }
+                if let next = candidate() { group.addTask { try? await self.describe(next, timeout: 2) } }
+            }
+            try Task.checkCancellation()
+            throw DLNAError.invalidResponse
+        }
+    }
+
+
+    func describe(_ url: URL, timeout: TimeInterval = 5) async throws -> CastDevice {
         guard ["http","https"].contains(url.scheme), let host = url.host else { throw DLNAError.invalidResponse }
-        let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 5))
+        let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: timeout))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw DLNAError.invalidResponse }
         let root = try XMLNode.parse(data)
         let base = root["URLBase"].flatMap { URL(string: $0, relativeTo: url) } ?? url
@@ -193,9 +248,7 @@ final class DLNAService {
         discoveredDevices.removeAll()
         discoveryError = nil
         // A direct description request works even when SSDP multicast is unavailable.
-        if let saved = savedRenderer, let address = saved["url"], let url = URL(string: address) {
-            discover(url, expectedID: saved["id"], expectedName: saved["name"])
-        }
+        discoverSaved()
         discovery = Task {
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { discoveryError = DLNAError.unavailable.localizedDescription; return }
@@ -209,6 +262,8 @@ final class DLNAService {
             var buffer = [UInt8](repeating: 0, count: 8192)
             while !Task.isCancelled {
                 if tick % 100 == 0 {
+                    // The saved TV may have been waking up when first asked.
+                    if tick > 0 { discoverSaved() }
                     for target in ["device:MediaRenderer:1", "service:AVTransport:1"] {
                         let query = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:\(target)\r\n\r\n"
                         let count = withUnsafePointer(to: &destination) { address in
@@ -247,15 +302,17 @@ final class DLNAService {
         return nil
     }
 
-    private func discover(_ url: URL, expectedID: String? = nil, expectedName: String? = nil) {
+    private func discoverSaved() {
+        guard let saved = savedRenderer, let url = saved["url"].flatMap(URL.init(string:)) else { return }
+        discover(url, saved: saved)
+    }
+
+    private func discover(_ url: URL, saved: [String:String]? = nil) {
         guard pending[url] == nil, !discoveredDevices.contains(where: { $0.location == url.absoluteString }) else { return }
         pending[url] = Task {
             defer { if !Task.isCancelled { pending[url] = nil } }
             guard let device = try? await describe(url), !Task.isCancelled else { return }
-            if let expectedID {
-                guard device.id == expectedID else { return }
-                if expectedID == url.absoluteString && device.name != expectedName { return }
-            }
+            if let saved, !Self.matches(device, saved: saved) { return }
             discoveryError = nil
             discoveredDevices.removeAll { $0.id == device.id }
             discoveredDevices.append(device)

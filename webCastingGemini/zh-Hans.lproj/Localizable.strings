@@ -35,8 +35,6 @@
 "Disconnect" = "断开";
 "Enter a URL or search for videos" = "输入网址或搜索视频";
 "Enter a valid URL or search term" = "请输入有效的网址或关键词";
-"Enter the full URL starting with http:// or https://." = "请输入以 http:// 或 https:// 开头的完整地址。";
-"Enter the full device description URL from your TV." = "输入电视提供的完整设备描述 URL";
 "Exit full screen" = "退出全屏";
 "Expand controls" = "展开遥控器";
 "Find a TV on your network" = "查找局域网电视";
@@ -139,3 +137,9 @@
 "the video has too many segments" = "视频分片过多";
 "a video segment is invalid" = "视频分片无效";
 "the video format is not supported" = "不支持该视频格式";
+"Last connected TV" = "上次连接的电视";
+"Can’t reach this TV. Check that it’s on and on the same network, and that Local Network access is allowed. If its IP address changed, connect manually." = "连接不上这台电视。请确认电视已开机、与本机在同一网络，并已允许访问本地网络。如果电视的 IP 地址变了，请手动连接。";
+"Forget this TV?" = "要忘记这台电视吗？";
+"To use it again, you’ll need to find it or enter its IP address." = "以后再用时，需要重新搜索或输入它的 IP 地址。";
+"Enter your TV’s IP address or its full description URL." = "输入电视的 IP 地址，或完整的设备描述地址。";
+"Enter an IP address such as 192.168.1.20, or a full URL." = "请输入 IP 地址（例如 192.168.1.20）或完整网址。";
