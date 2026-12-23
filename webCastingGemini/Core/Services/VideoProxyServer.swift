@@ -38,7 +38,9 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     private var entries: [String: Entry] = [:]
     private let entriesLock = NSLock()
     private let queue = DispatchQueue(label: "VideoProxyServer.network", qos: .userInitiated)
-    private let upstream = URLSession(configuration: .ephemeral)
+    private let upstream: URLSession
+
+    init(upstream: URLSession = URLSession(configuration: .ephemeral)) { self.upstream = upstream }
 
     private func start() throws {
         try stateLock.withLock {
@@ -86,7 +88,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
 
     func transportURL(for relay: URL, progress: @escaping @MainActor @Sendable (Int) -> Void) async throws -> (URL, Int) {
         guard var source = entry(for: relay.deletingPathExtension().lastPathComponent), source.playlist else {
-            throw URLError(.unsupportedURL)
+            throw TransportStream.Failure.unsupported
         }
         let stream = try await TransportStream.prepare(request(for: source), session: upstream, progress: progress)
         try Task.checkCancellation()
@@ -120,6 +122,21 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         return req
     }
 
+    private func load(_ part: TransportStream.Part, entry: Entry) async throws -> Data {
+        var req = request(for: entry)
+        req.url = part.url
+        req.timeoutInterval = 15
+        let segment = req
+        return try await TransportStream.retrying { [upstream] in
+            let (data, response) = try await upstream.data(for: segment)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw TransportStream.Failure.http((response as? HTTPURLResponse)?.statusCode ?? 0)
+            }
+            guard data.count == part.bytes.count, data.first == 0x47 else { throw TransportStream.Failure.invalidSegment }
+            return data
+        }
+    }
+
     private func sendStream(_ stream: TransportStream, entry: Entry, range: String?, head: Bool, conn: NWConnection) async {
         guard let wanted = TransportStream.range(range, length: stream.length) else {
             let reply = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(stream.length)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -129,20 +146,27 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         }
         var reply = range == nil ? "HTTP/1.1 200 OK\r\n" : "HTTP/1.1 206 Partial Content\r\n"
         if range != nil { reply += "Content-Range: bytes \(wanted.lowerBound)-\(wanted.upperBound - 1)/\(stream.length)\r\n" }
-        reply += "Content-Type: video/MP2T\r\nContent-Length: \(wanted.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+        reply += "Content-Type: video/MP2T\r\nContent-Length: \(wanted.count)\r\nAccept-Ranges: bytes\r\n"
+        reply += "contentFeatures.dlna.org: \(TransportStream.dlnaFeatures)\r\ntransferMode.dlna.org: Streaming\r\nConnection: close\r\n\r\n"
         var initial = Data(reply.utf8)
         var sent = false
+        // Fetch one segment ahead, so a slow or repeated request uses up the
+        // TV's reading time instead of leaving a gap.
+        var next: Task<Data, Error>?
+        defer { next?.cancel() }
         do {
             if head { try await write(initial, to: conn); conn.cancel(); return }
-            for part in stream.parts where wanted.overlaps(part.bytes) {
-                var req = request(for: entry)
-                req.url = part.url
-                let (data, response) = try await upstream.data(for: req)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                    if let http = response as? HTTPURLResponse { entry.report.record(.http(http.statusCode)) }
-                    throw URLError(.badServerResponse)
+            let parts = stream.parts.filter { wanted.overlaps($0.bytes) }
+            for (index, part) in parts.enumerated() {
+                let data: Data
+                if let next { data = try await next.value } else { data = try await load(part, entry: entry) }
+                next = nil
+                // A TV often opens a stream just to inspect its start, so wait
+                // for the first segment to be accepted before reading ahead.
+                if sent, index + 1 < parts.count {
+                    let following = parts[index + 1]
+                    next = Task { try await self.load(following, entry: entry) }
                 }
-                guard data.count == part.bytes.count, data.first == 0x47 else { throw URLError(.cannotDecodeContentData) }
                 let start = max(0, wanted.lowerBound - part.bytes.lowerBound)
                 let end = min(data.count, wanted.upperBound - part.bytes.lowerBound)
                 if !sent {
@@ -157,6 +181,7 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
             }
             conn.cancel()
         } catch {
+            if case .http(let status) = error as? TransportStream.Failure { entry.report.record(.http(status)) }
             if sent { conn.cancel() }
             else {
                 if case .requested = entry.report.value { entry.report.record(.failed) }
@@ -300,6 +325,10 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
             let code = total == nil ? http.statusCode : 200
             var head = "HTTP/1.1 \(code) \(httpReason(code))\r\n"
             for (key, value) in headers { head += "\(key): \(value)\r\n" }
+            let ranges = http.statusCode == 206 || http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "bytes"
+            if ranges, !rewrite, (200...299).contains(code) {
+                head += "contentFeatures.dlna.org: \(TransportStream.dlnaFeatures)\r\ntransferMode.dlna.org: Streaming\r\n"
+            }
             head += "Connection: close\r\n\r\n"
             // Send the first bytes together with the headers. Some renderers
             // close a GET if the first response contains only the headers.

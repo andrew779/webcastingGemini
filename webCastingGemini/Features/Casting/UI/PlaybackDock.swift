@@ -7,7 +7,8 @@ struct PlaybackDock: View {
     @Binding var expanded: Bool
     let compact: Bool
     let limited: Bool
-    @State private var preview: Double?
+    @State private var scrubber = Scrubber()
+    @GestureState private var touching = false
     @State private var fullScreen = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -16,6 +17,7 @@ struct PlaybackDock: View {
     private var busy: Bool { remote && dlna.busy }
     private var open: Bool { expanded && !limited }
     private var elapsed: Double { remote ? Double(dlna.position) : player.elapsed }
+    private var shown: Double { scrubber.preview ?? elapsed }
     private var duration: Double { remote ? Double(dlna.duration) : player.total }
     private var seekable: Bool { remote ? dlna.canSeek : player.seekable }
     private var title: String { remote ? dlna.title : player.title }
@@ -31,6 +33,7 @@ struct PlaybackDock: View {
             if let percent = dlna.preparation {
                 return String(format: String(localized: "Preparing TV stream %d%%"), percent)
             }
+            if dlna.reconnecting { return String(localized: "Reconnecting to TV") }
             if dlna.connectedDevice?.state == .connecting { return String(localized: "Connecting") }
             if dlna.connectedDevice?.state == .buffering || (playing && dlna.position == 0 && dlna.duration == 0) { return String(localized: "Loading") }
         } else if let issue = player.issue { return issue }
@@ -72,14 +75,20 @@ struct PlaybackDock: View {
             }
             if open {
                 HStack(spacing: 10) {
-                    Text(remote && !dlna.hasPosition ? "--:--" : clock(preview ?? elapsed))
+                    Text(remote && !dlna.hasPosition ? "--:--" : clock(shown))
                     Slider(value: Binding(get: {
-                        min(preview ?? elapsed, max(1, duration))
-                    }, set: { preview = $0 }), in: 0...max(1, duration)) { editing in
-                        if !editing, let preview {
-                            seek(preview)
-                            self.preview = nil
-                        }
+                        min(shown, max(1, duration))
+                    }, set: { scrubber.move(to: $0) }), in: 0...max(1, duration)) { editing in
+                        if !editing { release() }
+                    }
+                    // Since iOS 26, a drag that begins beside the thumb moves it but
+                    // never reports its end. Once the finger is gone and the thumb
+                    // has come to rest, finish the drag here.
+                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
+                    .task(id: [scrubber.preview, touching ? 1 : 0]) {
+                        guard scrubber.preview != nil, !touching else { return }
+                        try? await Task.sleep(for: .milliseconds(300))
+                        if !Task.isCancelled { release() }
                     }
                     .disabled(!seekable).accessibilityLabel(String(localized: "Playback position"))
                     .accessibilityAdjustableAction { direction in
@@ -89,7 +98,7 @@ struct PlaybackDock: View {
                         @unknown default: break
                         }
                     }
-                    .accessibilityValue(clock(preview ?? elapsed))
+                    .accessibilityValue(clock(shown))
                     Text(duration > 0 ? clock(duration) : "--:--")
                 }.font(.caption.monospacedDigit()).foregroundStyle(LiquidTheme.muted)
                 HStack(spacing: compact ? 10 : 22) {
@@ -113,7 +122,7 @@ struct PlaybackDock: View {
         .background(LiquidTheme.surface)
         .overlay(alignment: .top) { Divider() }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: open)
-        .onChange(of: title) { _, _ in preview = nil }
+        .onChange(of: title) { _, _ in scrubber.cancel() }
         .fullScreenCover(isPresented: $fullScreen) {
             if let av = player.player {
                 ZStack(alignment: .topTrailing) {
@@ -147,6 +156,10 @@ struct PlaybackDock: View {
         let seconds = Int(value)
         let formatted = DLNACommand.clock(seconds)
         return seconds < 3600 ? String(formatted.dropFirst(3)) : formatted
+    }
+
+    private func release() {
+        if let target = scrubber.finish() { seek(target) }
     }
 
     private func seek(_ target: Double) {

@@ -174,6 +174,12 @@ class BrowserViewController: UIViewController, WKNavigationDelegate, WKScriptMes
             else { viewModel?.updateContext(title: body["title"] as? String ?? "", episode: episode) }
             return
         }
+        if kind == "time" {
+            if let url = (body["url"] as? String).flatMap(URL.init(string:)), let time = body["time"] as? Double {
+                viewModel?.recordPosition(time, for: url)
+            }
+            return
+        }
         switch kind {
         #if DEBUG
         case "log":

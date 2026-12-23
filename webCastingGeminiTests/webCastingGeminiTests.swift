@@ -74,7 +74,7 @@ struct CastingTests {
         #expect(DLNACommand.seek(600).arguments == "<Unit>REL_TIME</Unit><Target>00:10:00</Target>")
         let payload = DLNACommand.load(URL(string: "https://test.example/a.mp4")!, title: "A & B", duration: 100).arguments
         #expect(payload.contains("A &amp;amp; B"))
-        #expect(payload.contains("http-get:*:video/mp4:*"))
+        #expect(payload.contains("http-get:*:video/mp4:DLNA.ORG_OP=01;"))
         #expect(payload.contains("00:01:40"))
         #expect(DLNACommand.load(URL(string: "https://test.example/a?x=1&y=2")!).arguments.contains("x=1&amp;y=2"))
     }
@@ -137,6 +137,423 @@ struct CastingTests {
     }
 }
 
+/// A scriptable TV and video source. Every test uses its own host names, so the
+/// shared table never mixes sessions.
+private final class FakeNetwork: URLProtocol, @unchecked Sendable {
+    typealias Reply = @Sendable (_ action: String, _ body: String) -> (Int, String)?
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var hosts = [String: Reply]()
+    static func on(_ host: String, _ reply: @escaping Reply) { lock.withLock { hosts[host] = reply } }
+    static var session: URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FakeNetwork.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        var body = Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { body.append(contentsOf: buffer.prefix(count)) }
+            stream.close()
+        }
+        let soap = request.value(forHTTPHeaderField: "SOAPACTION")
+        let action = soap.map { String($0.dropLast().split(separator: "#").last ?? "") } ?? request.url!.path
+        let reply = Self.lock.withLock { Self.hosts[request.url!.host!] }
+        guard let (status, fields) = reply?(action, String(decoding: body, as: UTF8.self)) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        var text = fields
+        if soap != nil {
+            let result = status == 200 ? "<\(action)Response>\(fields)</\(action)Response>" : "<Fault><errorCode>\(fields)</errorCode></Fault>"
+            text = "<Envelope><Body>\(result)</Body></Envelope>"
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Length": "\(text.utf8.count)"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if request.httpMethod != "HEAD" { client?.urlProtocol(self, didLoad: Data(text.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private final class FakeTV: @unchecked Sendable {
+    private let lock = NSLock()
+    private var states = ["STOPPED"]
+    private var online = true
+    private var refusal: String?
+    private var loads = [String]()
+    private var targets = [String]()
+    private var current = "STOPPED"
+    private var seekable: Set = ["PLAYING", "PAUSED_PLAYBACK"]
+    private var followsCommands = false
+    private var time = "00:00:02"
+    private var commands = [String]()
+    private var details = ""
+    private var miss: (near: Int, far: Int)?
+    private var ticking = false
+    private var frozen = false
+    private var briefRefusals = [String: String]()
+    let host: String
+    init(_ host: String) {
+        self.host = host
+        FakeNetwork.on(host) { [weak self] action, body in self?.reply(action, body) }
+    }
+    /// Transport states in polling order. The last one repeats.
+    func afterPlay(_ next: String...) { lock.withLock { states = next } }
+    func refusePlay(_ code: String) { lock.withLock { refusal = code } }
+    /// Measured on an LG UJ6570: it seeks while playing, but answers 501 when
+    /// paused. A Seek before playback can make it refuse the next Play (701).
+    func behaveLikeLG(seeking: Bool = true) {
+        lock.withLock {
+            followsCommands = true
+            seekable = seeking ? ["PLAYING"] : []
+        }
+    }
+    /// An LG guesses the byte position of a distant jump from the average bit
+    /// rate and lands up to 37 s away. A second jump from nearby is accurate.
+    func missJumps(near: Int = 0, far: Int) { lock.withLock { miss = (near, far) } }
+    /// Playback advances by a second whenever its position is queried.
+    func advance() { lock.withLock { ticking = true } }
+    /// Seen on the LG: it reports PLAYING but stops reading and moving, refuses
+    /// to seek, and only recovers when the video is loaded again.
+    func freeze() { lock.withLock { frozen = true } }
+    /// The LG also answers with errors while it is still changing state.
+    func refuseOnce(_ codes: [String: String]) { lock.withLock { briefRefusals = codes } }
+    private func clock(_ value: Int) -> String {
+        String(format: "%02d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
+    }
+    /// The viewer used the TV's own remote.
+    func moveWithRemote(to value: String) { lock.withLock { time = value } }
+    func setOnline(_ value: Bool) { lock.withLock { online = value } }
+    var loaded: [String] { lock.withLock { loads } }
+    var seeks: [String] { lock.withLock { targets } }
+    /// Accepted and refused commands since the last call, without status queries.
+    func takeCommands() -> [String] { lock.withLock { defer { commands = [] }; return commands } }
+    var metadata: String { lock.withLock { details } }
+    var device: CastDevice {
+        CastDevice(uuid: host, name: "TV", modelName: "LG TV", host: "127.0.0.1", port: 80, type: .dlna,
+                   location: nil, controlURL: "http://\(host)/control")
+    }
+    private func reply(_ action: String, _ body: String) -> (Int, String)? {
+        lock.withLock {
+            guard online else { return nil }
+            if !action.hasPrefix("Get") { commands.append(action) }
+            if let code = briefRefusals.removeValue(forKey: action) { return (500, code) }
+            let next = ["SetAVTransportURI": "STOPPED", "Play": "PLAYING", "Pause": "PAUSED_PLAYBACK", "Stop": "STOPPED"][action]
+            if followsCommands, let next { states = [next]; current = next }
+            switch action {
+            case "SetAVTransportURI":
+                details = body
+                frozen = false
+                time = "00:00:02"
+                loads.append(String(body.components(separatedBy: "<CurrentURI>").last!.prefix { $0 != "<" }))
+            case "Play": if let refusal { return (500, refusal) }
+            case "GetTransportInfo":
+                current = states.count > 1 ? states.removeFirst() : states[0]
+                return (200, "<CurrentTransportState>\(current)</CurrentTransportState>")
+            case "Seek":
+                // Real TVs refuse to seek before playback has begun.
+                guard !frozen, seekable.contains(current) else { return (500, followsCommands ? "501" : "701") }
+                let wanted = String(body.components(separatedBy: "<Target>").last!.prefix { $0 != "<" })
+                targets.append(wanted)
+                if let miss, let target = DLNACommand.seconds(wanted), let now = DLNACommand.seconds(time) {
+                    time = clock(target + (abs(target - now) > 60 ? miss.far : miss.near))
+                } else { time = wanted }
+            case "GetPositionInfo":
+                if ticking, !frozen, current == "PLAYING", let now = DLNACommand.seconds(time) { time = clock(now + 1) }
+                return (200, "<RelTime>\(time)</RelTime><TrackDuration>00:00:11</TrackDuration>")
+            default: break
+            }
+            return (200, "")
+        }
+    }
+}
+
+@MainActor
+struct RelaySessionTests {
+    private func manager(_ tv: FakeTV) -> CastingManager {
+        let service = DLNAService(session: FakeNetwork.session, defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        let manager = CastingManager(service: service, relay: VideoProxyServer(upstream: FakeNetwork.session), pollInterval: .milliseconds(10))
+        manager.connect(to: tv.device)
+        return manager
+    }
+
+    /// Two transport segments of 188 bytes, 4 and 7 seconds long.
+    private func episode(_ host: String, segment: Int = 200, lengths: (Int, Int) = (4, 7)) -> DetectedVideo {
+        FakeNetwork.on(host) { path, _ in
+            path == "/ep.m3u8" ? (200, "#EXTM3U\n#EXTINF:\(lengths.0),\na.ts\n#EXTINF:\(lengths.1),\nb.ts\n#EXT-X-ENDLIST\n")
+                : (segment, "G" + String(repeating: "x", count: 187))
+        }
+        return DetectedVideo(title: "Episode", url: URL(string: "https://\(host)/ep.m3u8?token=secret")!, quality: "HLS", isPreferred: true)
+    }
+
+    private func waitFor(_ condition: () -> Bool) async throws {
+        for _ in 0..<250 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(condition())
+    }
+
+    @Test func outageKeepsSessionAndRelayedEpisode() async throws {
+        let tv = FakeTV("outage.test")
+        tv.afterPlay("PLAYING")
+        let manager = manager(tv)
+        manager.cast(episode("outage-source.test"), relay: true)
+        try await waitFor { manager.canSeek && manager.duration == 11 }
+        let stream = try #require(tv.loaded.last.flatMap(URL.init(string:)))
+        #expect(stream.pathExtension == "ts")
+
+        tv.setOnline(false)
+        try await waitFor { manager.reconnecting || !manager.isCasting }
+        #expect(manager.isCasting)
+        // The TV may still be reading ahead while its control service is silent.
+        let (_, response) = try await URLSession.shared.data(from: stream)
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+
+        tv.setOnline(true)
+        try await waitFor { !manager.reconnecting }
+        #expect(manager.isPlaying && manager.error == nil)
+        manager.seek(6)
+        try await waitFor { tv.seeks == ["00:00:06"] && manager.isPlaying && manager.position == 6 }
+        #expect(tv.loaded.count == 1)
+        manager.stop()
+    }
+
+    @Test func slowStartIsNotAFailure() async throws {
+        let tv = FakeTV("slow.test")
+        tv.afterPlay("STOPPED", "STOPPED", "STOPPED", "STOPPED", "STOPPED", "STOPPED", "PLAYING")
+        let manager = manager(tv)
+        try await Task.sleep(for: .milliseconds(100))
+        tv.afterPlay("STOPPED", "STOPPED", "STOPPED", "STOPPED", "STOPPED", "STOPPED", "PLAYING")
+        manager.cast(DetectedVideo(title: "Movie", url: URL(string: "https://slow-source.test/a.mp4")!, quality: "MP4", isPreferred: true))
+        try await waitFor { manager.isPlaying || manager.error != nil }
+        #expect(manager.isPlaying && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func startupThatNeverPlaysIsReported() async throws {
+        let tv = FakeTV("never.test")
+        let manager = manager(tv)
+        manager.cast(DetectedVideo(title: "Movie", url: URL(string: "https://never-source.test/a.mp4")!, quality: "MP4", isPreferred: true))
+        try await waitFor { manager.error != nil }
+        #expect(!manager.isCasting)
+    }
+
+    @Test func compatibilityFailureIsExplainedWithoutTheAddress() async throws {
+        let tv = FakeTV("refuse.test")
+        tv.refusePlay("501")
+        let manager = manager(tv)
+        manager.cast(episode("refuse-source.test", segment: 403), relay: true)
+        try await waitFor { manager.error != nil }
+        let message = try #require(manager.error)
+        #expect(tv.loaded.last?.hasSuffix(".m3u8") == true)
+        #expect(message.contains("501") && message.contains("403"))
+        #expect(!message.contains("refuse-source") && !message.contains("secret"))
+    }
+
+    @Test func relayedEpisodeKeepsItsWholeTimelineOnTheTV() async throws {
+        let tv = FakeTV("resume.test")
+        tv.behaveLikeLG()
+        let manager = manager(tv)
+        var video = episode("resume-source.test")
+        video.startTime = 6
+        manager.cast(video, relay: true)
+        try await waitFor { manager.canSeek && manager.isPlaying }
+        try await waitFor { manager.position == 6 }
+        #expect(tv.takeCommands() == ["SetAVTransportURI", "Play", "Seek"])
+        #expect(manager.position == 6 && manager.duration == 11)
+        // The TV learns the full length and that its own controls can seek.
+        #expect(tv.metadata.contains("00:00:11") && tv.metadata.contains("DLNA.ORG_OP=01"))
+        let stream = try #require(tv.loaded.last.flatMap(URL.init(string:)))
+        let (data, response) = try await URLSession.shared.data(from: stream)
+        #expect(data.count == 376)
+        let features = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "contentFeatures.dlna.org")
+        #expect(features?.contains("DLNA.ORG_OP=01") == true)
+
+        manager.seek(9)
+        try await waitFor { !manager.busy && manager.position == 9 }
+        #expect(tv.takeCommands() == ["Seek"])
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused && !manager.busy }
+        manager.seek(3)
+        try await waitFor { !manager.busy && manager.position == 3 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(tv.takeCommands() == ["Pause", "Seek", "Play", "Seek", "Pause"])
+        #expect(manager.connectedDevice?.state == .paused && manager.error == nil)
+        #expect(tv.loaded.count == 1)
+        manager.stop()
+    }
+
+    @Test func distantJumpIsCorrectedOnce() async throws {
+        let tv = FakeTV("distant.test")
+        tv.behaveLikeLG()
+        tv.missJumps(far: 37)
+        let manager = manager(tv)
+        var video = episode("distant-source.test", lengths: (900, 900))
+        video.startTime = 300
+        manager.cast(video, relay: true)
+        // Resuming must not skip half a minute of the episode either.
+        try await waitFor { tv.seeks == ["00:05:00", "00:05:00"] && manager.position == 300 && manager.canSeek }
+        manager.seek(1200)
+        try await waitFor { tv.seeks.count == 4 && manager.position == 1200 && manager.canSeek }
+        #expect(tv.seeks.suffix(2) == ["00:20:00", "00:20:00"])
+        // A short skip is accurate, and the remote may go wherever it likes.
+        manager.seek(1215)
+        try await waitFor { !manager.busy && manager.position == 1215 }
+        try await Task.sleep(for: .milliseconds(150))
+        tv.moveWithRemote(to: "00:02:00")
+        try await waitFor { manager.position == 120 }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.seeks.count == 5 && manager.position == 120)
+        manager.stop()
+    }
+
+    @Test func frozenTVResumesTheWholeEpisode() async throws {
+        let tv = FakeTV("frozen.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let manager = manager(tv)
+        manager.cast(episode("frozen-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek }
+        manager.seek(600)
+        try await waitFor { manager.position >= 603 }
+        tv.freeze()
+        // Nobody has to notice: the same stream is opened again where it stopped.
+        try await waitFor { tv.loaded.count == 2 && tv.seeks.count > 1 && manager.isPlaying && manager.position > 603 }
+        let resumed = try #require(tv.seeks.last.flatMap(DLNACommand.seconds))
+        #expect(resumed >= 603 && resumed < 660)
+
+        // A jump on a frozen TV is refused, but still ends where it was asked to.
+        try await waitFor { manager.canSeek }
+        tv.freeze()
+        manager.seek(1200)
+        try await waitFor { tv.loaded.count == 3 && manager.isPlaying && manager.position >= 1201 }
+        #expect(tv.seeks.last == "00:20:00")
+        #expect(Set(tv.loaded).count == 1 && manager.duration == 1800 && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func briefRefusalsDoNotEndTheCast() async throws {
+        let tv = FakeTV("refusals.test")
+        tv.behaveLikeLG()
+        tv.refuseOnce(["SetAVTransportURI": "501", "Play": "701", "Seek": "501"])
+        let manager = manager(tv)
+        var video = episode("refusals-source.test")
+        video.startTime = 6
+        manager.cast(video, relay: true)
+        try await waitFor { manager.isPlaying && manager.position == 6 }
+        // This TV never reports progress, which alone is no reason to reload.
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(tv.loaded.count == 1 && tv.seeks == ["00:00:06"] && manager.error == nil)
+        // While changing state the LG also claims it cannot seek at all (710).
+        tv.refuseOnce(["Seek": "710"])
+        manager.seek(9)
+        try await waitFor { !manager.busy && manager.position == 9 }
+        #expect(tv.loaded.count == 1 && tv.seeks == ["00:00:06", "00:00:09"] && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func inaccurateTVIsNotCorrectedForever() async throws {
+        let tv = FakeTV("inaccurate.test")
+        tv.behaveLikeLG()
+        tv.missJumps(near: 20, far: 20)
+        let manager = manager(tv)
+        manager.cast(episode("inaccurate-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek }
+        manager.seek(600)
+        try await waitFor { tv.seeks.count == 2 && manager.position == 620 }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(tv.seeks.count == 2 && manager.position == 620)
+        manager.stop()
+    }
+
+    @Test func relayedEpisodeReopensWhenTheTVCannotSeek() async throws {
+        let tv = FakeTV("noseek.test")
+        tv.behaveLikeLG(seeking: false)
+        let manager = manager(tv)
+        var video = episode("noseek-source.test")
+        video.startTime = 6
+        manager.cast(video, relay: true)
+        // The second segment begins at 4 s, and the TV reports 2 s into it.
+        try await waitFor { tv.loaded.count == 2 && manager.canSeek && manager.position == 6 }
+        #expect(manager.duration == 11)
+        let stream = try #require(tv.loaded.last.flatMap(URL.init(string:)))
+        let (data, _) = try await URLSession.shared.data(from: stream)
+        #expect(data.count == 188)
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused && !manager.busy }
+        manager.seek(0)
+        try await waitFor { tv.loaded.count == 3 && manager.canSeek && manager.position == 2 }
+        #expect(manager.connectedDevice?.state == .paused && manager.error == nil)
+        manager.stop()
+    }
+
+    private func movie(_ host: String, from start: Double) -> DetectedVideo {
+        var video = DetectedVideo(title: "Movie", url: URL(string: "https://\(host)/a.mp4")!, quality: "MP4", isPreferred: true)
+        video.startTime = start
+        return video
+    }
+
+    @Test func directVideoSeeksOnceItIsPlaying() async throws {
+        let tv = FakeTV("direct.test")
+        let manager = manager(tv)
+        try await Task.sleep(for: .milliseconds(60))
+        tv.afterPlay("STOPPED", "TRANSITIONING", "PLAYING")
+        manager.cast(movie("direct-source.test", from: 7))
+        try await waitFor { !tv.seeks.isEmpty }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.seeks == ["00:00:07"] && tv.loaded.count == 1)
+        manager.cast(movie("direct-source.test", from: 0))
+        try await waitFor { tv.loaded.count == 2 && manager.canSeek }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.seeks.count == 1)
+        manager.stop()
+    }
+
+    @Test func manualSeekReplacesTheStartPosition() async throws {
+        let tv = FakeTV("manual.test")
+        let manager = manager(tv)
+        try await Task.sleep(for: .milliseconds(60))
+        tv.afterPlay("PAUSED_PLAYBACK")
+        manager.cast(movie("manual-source.test", from: 7))
+        try await waitFor { manager.canSeek }
+        manager.seek(3)
+        try await waitFor { tv.seeks == ["00:00:03"] }
+        tv.afterPlay("PLAYING")
+        try await waitFor { manager.isPlaying }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.seeks == ["00:00:03"])
+        manager.stop()
+    }
+
+    @Test func screenStaysAwakeOnlyWhileRelaying() async throws {
+        let tv = FakeTV("awake.test")
+        tv.afterPlay("PLAYING")
+        let manager = manager(tv)
+        let video = episode("awake-source.test")
+        manager.cast(video)
+        try await waitFor { manager.canSeek }
+        #expect(!manager.keepsAwake)
+        manager.cast(video, relay: true)
+        try await waitFor { tv.loaded.count == 2 && manager.canSeek }
+        #expect(manager.keepsAwake)
+        // A TV that stays unreachable must not drain the phone.
+        tv.setOnline(false)
+        try await waitFor { !manager.keepsAwake }
+        #expect(manager.isCasting)
+        tv.setOnline(true)
+        try await waitFor { manager.keepsAwake }
+        manager.stop()
+        try await waitFor { !manager.isCasting }
+        #expect(!manager.keepsAwake)
+    }
+}
+
 @MainActor
 struct BrowserPresentationTests {
     @Test func addressAndSearch() throws {
@@ -182,6 +599,47 @@ struct BrowserPresentationTests {
         source.likelyAd = true
         vm.addDetectedVideo(source)
         #expect(vm.detectedVideos.featured.isEmpty)
+    }
+
+    @Test func castingContinuesFromThePagePosition() {
+        let vm = BrowserViewModel()
+        let url = URL(string: "https://example.org/a.m3u8")!
+        let show = DetectedVideo(title: "Show", url: url, quality: "HLS", isPreferred: true, metadata: VideoMetadata(duration: 1500))
+        #expect(vm.startTime(for: show) == 0)
+        vm.recordPosition(190, for: url)
+        #expect(vm.startTime(for: show) == 190)
+        let other = DetectedVideo(title: "Show", url: URL(string: "https://example.org/b.m3u8")!, quality: "HLS", isPreferred: true)
+        #expect(vm.startTime(for: other) == 0)
+        // Barely started or already finished: play the whole video.
+        vm.recordPosition(3, for: url)
+        #expect(vm.startTime(for: show) == 0)
+        vm.recordPosition(1495, for: url)
+        #expect(vm.startTime(for: show) == 0)
+        for invalid in [-1, .nan, .infinity, 1e12] as [Double] {
+            vm.recordPosition(190, for: url)
+            vm.recordPosition(invalid, for: url)
+            #expect(vm.startTime(for: show) == 190)
+        }
+        vm.changeEpisode("EP 2")
+        #expect(vm.startTime(for: show) == 0)
+    }
+
+    /// iOS 26 sliders write the released value once more, without a second end event.
+    @Test func releasedSliderFollowsPlaybackAgain() {
+        var slider = Scrubber()
+        slider.move(to: 14.6)
+        slider.move(to: 17.25)
+        #expect(slider.preview == 17.25)
+        #expect(slider.finish() == 17.25)
+        slider.move(to: 17.25)
+        #expect(slider.preview == nil)
+        // A real drag may still pass through or end at the same place.
+        slider.move(to: 20)
+        #expect(slider.preview == 20)
+        slider.move(to: 17.25)
+        #expect(slider.preview == 17.25)
+        #expect(slider.finish() == 17.25)
+        #expect(slider.finish() == nil)
     }
 
     @Test func adHostMatchIsExact() {

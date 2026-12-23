@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const messages = [], events = {}, ticks = {};
 const location = { href: "https://example.org/play/1" };
 const video = {
-    src: "https://S1-A1.global-cdn.me./a.mp4", paused: false, duration: 30,
+    src: "https://S1-A1.global-cdn.me./a.mp4", paused: false, duration: 30, currentTime: 0,
     getElementsByTagName: () => [],
     getBoundingClientRect: () => ({ width: 480, height: 270 }),
     addEventListener: (name, fn) => { events[name] = fn.bind(video); }
@@ -41,4 +41,25 @@ video.src = "https://example.org/second.m3u8";
 events.playing();
 assert.equal(found()[1].episode, "第2集");
 assert.equal(messages.filter(m => m.kind === "route").length, 1);
-console.log("Passed ad exclusion, player detection, and episode change");
+const times = () => messages.filter(m => m.kind === "time");
+video.currentTime = 190;
+events.timeupdate();
+assert.equal(times().length, 1);
+assert.equal(times()[0].url, "https://example.org/second.m3u8");
+assert.equal(times()[0].time, 190);
+video.currentTime = 190.4;
+events.timeupdate();
+assert.equal(times().length, 1, "small steps are not reported");
+events.pause();
+assert.equal(times()[1].time, 190.4, "a pause reports the exact position");
+video.currentTime = 60;
+events.seeked();
+assert.equal(times()[2].time, 60);
+video.duration = Infinity;
+video.currentTime = 500;
+events.timeupdate();
+video.duration = 1800;
+video.src = "blob:https://example.org/1";
+events.timeupdate();
+assert.equal(times().length, 3, "live streams and blobs have no reusable position");
+console.log("Passed ad exclusion, player detection, episode change, and playback position");

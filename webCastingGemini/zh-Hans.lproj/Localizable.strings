@@ -29,7 +29,7 @@
 "Connect to TV" = "连接电视";
 "Connecting" = "正在连接";
 "Connecting…" = "正在连接…";
-"Connection lost. Your TV may still be playing." = "与电视失去连接，电视可能仍在播放。";
+"Reconnecting to TV" = "正在重新连接电视";
 "Couldn’t open page" = "页面无法打开";
 "Detected video" = "检测到的视频";
 "Disconnect" = "断开";
@@ -128,3 +128,14 @@
 "Preparing TV stream %d%%" = "正在准备视频 %d%%";
 "TV rejected the HLS playlist (501). Try a different source or AirPlay." = "电视拒绝了 HLS 播放列表（501）。请尝试其他播放源或 AirPlay。";
 "TV could not complete %@ (501). Try another source or AirPlay." = "电视无法完成 %@（501）。请尝试其他播放源或 AirPlay。";
+"LG compatibility mode could not start: %@." = "LG 兼容模式未能启动：%@。";
+"the video source returned HTTP %d" = "视频源返回 HTTP %d";
+"the video source timed out" = "视频源响应超时";
+"the video source could not be reached" = "无法连接视频源";
+"the video is encrypted" = "视频已加密";
+"the video is a live stream" = "视频是直播";
+"the video has inserted sections" = "视频含有插入片段";
+"the audio is a separate track" = "音频是独立轨道";
+"the video has too many segments" = "视频分片过多";
+"a video segment is invalid" = "视频分片无效";
+"the video format is not supported" = "不支持该视频格式";

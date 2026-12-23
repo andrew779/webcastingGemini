@@ -5,6 +5,7 @@
 // Sends messages to the native side via window.webkit.messageHandlers.videoHandler.
 // Message shape:
 //   { kind: "video"|"log"|"error", url, type, title, pageUrl, userAgent, mime }
+//   { kind: "time", url, time } while a page video plays, seeks or pauses
 
 (function () {
     if (window.__videoDetectorInstalled) return;
@@ -216,6 +217,19 @@
     // ---------------------------------------------------------------------
     // <video> element tracking
     // ---------------------------------------------------------------------
+    // Casting continues from here. Live streams and blob: sources are skipped
+    // because their position means nothing to another player.
+    var reported = new WeakMap();
+    function reportPosition(element, exact) {
+        var src = element.currentSrc || element.src;
+        var time = element.currentTime;
+        if (!/^https?:/i.test(src || "") || !Number.isFinite(element.duration) || !Number.isFinite(time)) return;
+        var last = reported.get(element);
+        if (!exact && last && last.src === src && Math.abs(time - last.time) < 1) return;
+        reported.set(element, {src: src, time: time});
+        post({ kind: "time", url: src, time: time });
+    }
+
     function attachListeners(node) {
         if (!node || node.__vdAttached) return;
         node.__vdAttached = true;
@@ -225,6 +239,9 @@
                 var src = this.currentSrc || this.src;
                 if (src) notifyVideoFound(src, "video." + ev, "", this);
             });
+        });
+        ["timeupdate", "seeked", "pause"].forEach(function (ev) {
+            node.addEventListener(ev, function () { reportPosition(this, ev !== "timeupdate"); });
         });
     }
 

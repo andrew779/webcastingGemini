@@ -72,12 +72,15 @@ class BrowserViewModel: ObservableObject {
 
     private(set) var currentEpisode = ""
     private var probes: [UUID: Task<Void, Never>] = [:]
+    /// Page playback positions. Not published: they change every second.
+    private var positions: [URL: Double] = [:]
 
     func changeEpisode(_ episode: String) {
         generation = UUID()
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
         detectedVideos.removeAll()
+        positions.removeAll()
         currentEpisode = episode
     }
 
@@ -126,6 +129,19 @@ class BrowserViewModel: ObservableObject {
         detectedVideos.insert(video, at: 0)
         resort()
         if !video.likelyAd && video.metadata == nil { probeMetadata(for: video) }
+    }
+
+    func recordPosition(_ seconds: Double, for url: URL) {
+        guard (0...8640000).contains(seconds), positions[url] != nil || positions.count < 100 else { return }
+        positions[url] = seconds
+    }
+
+    /// Where casting should begin. A video that has barely started or is about
+    /// to end plays from the beginning.
+    func startTime(for video: DetectedVideo) -> Double {
+        guard let position = positions[video.url], position >= 5 else { return 0 }
+        if let duration = video.duration, position > duration - 10 { return 0 }
+        return position
     }
 
     private func probeMetadata(for video: DetectedVideo) {

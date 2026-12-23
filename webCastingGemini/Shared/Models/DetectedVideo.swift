@@ -13,6 +13,8 @@ struct DetectedVideo: Identifiable, Hashable {
     var likelyAd = false
     var superseded = false
     var observedDuration: Double?
+    /// Where the page player was when casting was requested, in seconds.
+    var startTime = 0.0
 
     var duration: Double? { observedDuration ?? metadata?.duration }
     var shortClip: Bool { duration.map { $0 > 0 && $0 < 60 } ?? false }

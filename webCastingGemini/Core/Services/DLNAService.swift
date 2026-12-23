@@ -91,8 +91,9 @@ enum DLNACommand {
             let uri = escaped(url.absoluteString)
             let length = duration.flatMap { $0 > 0 ? " duration=\"\(Self.clock($0))\"" : nil } ?? ""
             let type = mime ?? (url.pathExtension.lowercased() == "mp4" ? "video/mp4" : "*")
+            let features = ["video/mp2t", "video/mp4"].contains(type) ? TransportStream.dlnaFeatures : "*"
             let metadata = """
-            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1" parentID="0" restricted="1"><dc:title>\(escaped(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:\(type):*"\(length)>\(uri)</res></item></DIDL-Lite>
+            <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="1" parentID="0" restricted="1"><dc:title>\(escaped(title))</dc:title><upnp:class>object.item.videoItem</upnp:class><res protocolInfo="http-get:*:\(type):\(features)"\(length)>\(uri)</res></item></DIDL-Lite>
             """
             return "<CurrentURI>\(uri)</CurrentURI><CurrentURIMetaData>\(escaped(metadata))</CurrentURIMetaData>"
         case .play: return "<Speed>1</Speed>"

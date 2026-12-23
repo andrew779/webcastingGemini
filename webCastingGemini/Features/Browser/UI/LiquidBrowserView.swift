@@ -94,6 +94,9 @@ struct LiquidBrowserView: View {
         .onChange(of: dlna.isPlaying) { _, active in
             if active { browser.actionSubject.send(.pausePageMedia) }
         }
+        .onChange(of: dlna.keepsAwake) { _, active in
+            UIApplication.shared.isIdleTimerDisabled = active
+        }
         .onChange(of: player.isCasting) { _, active in
             if active { browser.actionSubject.send(.pausePageMedia) }
         }
@@ -183,6 +186,8 @@ struct LiquidBrowserView: View {
 
     private func cast(_ video: DetectedVideo) {
         guard !dlna.busy else { return }
+        var video = video
+        video.startTime = browser.startTime(for: video)
         if dlna.connectedDevice != nil { dlna.cast(video, relay: dlna.useRelay) }
         else { player.castVideo(video) }
         if let url = page ?? URL(string: browser.currentURLString), url.host != nil {

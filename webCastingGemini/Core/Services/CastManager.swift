@@ -76,6 +76,9 @@ class CastManager: NSObject, ObservableObject {
             }
         }
 
+        if video.startTime > 0 {
+            player?.seek(to: CMTime(seconds: video.startTime, preferredTimescale: 600))
+        }
         self.player?.play()
         waiting = true
         self.isCasting = true
