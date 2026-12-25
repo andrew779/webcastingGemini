@@ -127,9 +127,51 @@ final class DLNAService {
     private let savedKey = "dlna.lastRenderer"
     var savedRenderer: [String:String]? { defaults.dictionary(forKey: savedKey) as? [String:String] }
 
-    init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard) {
+    /// Looking for the player of a device that answered the search.
+    @Published private(set) var examining = false
+    private var examination: Task<Void, Never>? { didSet { examining = examination != nil } }
+    private var candidates = [String]()
+    private var examined = Set<String>()
+    private var searchBegan: ContinuousClock.Instant?
+    private let targets: () -> [sockaddr_in]
+
+    init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard,
+         targets: @escaping () -> [sockaddr_in] = { DLNAService.everyone() }) {
         self.session = session
         self.defaults = defaults
+        self.targets = targets
+    }
+
+    static func target(_ host: String, port: UInt16 = 1900) -> sockaddr_in {
+        var target = sockaddr_in()
+        target.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        target.sin_family = sa_family_t(AF_INET)
+        target.sin_port = port.bigEndian
+        target.sin_addr.s_addr = inet_addr(host)
+        return target
+    }
+
+    private static let multicast = "239.255.255.250"
+
+    /// iOS refuses the multicast address without a permission from Apple, but
+    /// lets an app ask every address of the home network by itself.
+    private static func everyone() -> [sockaddr_in] {
+        var hosts = Set<UInt32>()
+        for item in LocalNetwork.interfaces() where item.address >> 16 != 0xA9FE { // not self-assigned
+            hosts.formUnion(neighbours(of: item.address, mask: item.mask))
+        }
+        return [target(multicast)] + hosts.sorted().map { host in
+            var item = target("0.0.0.0")
+            item.sin_addr.s_addr = host.bigEndian
+            return item
+        }
+    }
+
+    /// The other addresses of a network, or of the nearest part of a large one.
+    static func neighbours(of address: UInt32, mask: UInt32) -> [UInt32] {
+        let mask = max(mask, 0xFFFFFF00), first = address & mask, last = first | ~mask
+        guard last - first > 2 else { return [] }
+        return (first + 1..<last).filter { $0 != address }
     }
 
     func remember(_ device: CastDevice) {
@@ -156,7 +198,17 @@ final class DLNAService {
 
     func locateSaved() async throws -> CastDevice {
         guard let saved = savedRenderer, let url = saved["url"].flatMap(URL.init(string:)) else { throw DLNAError.invalidResponse }
-        return try await locate(url) { Self.matches($0, saved: saved) }
+        do {
+            return try await locate(url) { Self.matches($0, saved: saved) }
+        } catch {
+            // It may have a new address, which the running search can find.
+            while true {
+                try Task.checkCancellation()
+                if let found = discoveredDevices.first(where: { Self.matches($0, saved: saved) }) { return found }
+                guard let began = searchBegan, began.duration(to: .now) < .seconds(3) || examining || !candidates.isEmpty else { throw error }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
 
     /// Finds the TV at `url` even if it has moved to another port, as LG webOS
@@ -199,10 +251,18 @@ final class DLNAService {
 
 
     func describe(_ url: URL, timeout: TimeInterval = 5) async throws -> CastDevice {
-        guard ["http","https"].contains(url.scheme), let host = url.host else { throw DLNAError.invalidResponse }
+        try Self.renderer(in: await description(at: url, timeout: timeout), at: url)
+    }
+
+    private func description(at url: URL, timeout: TimeInterval = 5) async throws -> XMLNode {
+        guard ["http","https"].contains(url.scheme) else { throw DLNAError.invalidResponse }
         let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: timeout))
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw DLNAError.invalidResponse }
-        let root = try XMLNode.parse(data)
+        return try XMLNode.parse(data)
+    }
+
+    private static func renderer(in root: XMLNode, at url: URL) throws -> CastDevice {
+        guard let host = url.host else { throw DLNAError.invalidResponse }
         let base = root["URLBase"].flatMap { URL(string: $0, relativeTo: url) } ?? url
         guard let device = root.find("device"), let services = device.find("serviceList") else { throw DLNAError.invalidResponse }
         for service in services.children {
@@ -243,40 +303,46 @@ final class DLNAService {
         return values
     }
 
+    /// Whether the device may have a player besides the service that answered.
+    /// Lamps, routers and printers say what they are and are left alone.
+    private static func mayBeTV(_ root: XMLNode) -> Bool {
+        guard let device = root.find("device") else { return true }
+        return device["deviceType"]?.contains("dial-multiscreen-org") == true
+            || device["manufacturer"]?.hasPrefix("LG") == true
+    }
+
     // SSDP replies arrive on the ephemeral source port. Keep the same unconnected
     // UDP socket for all responders, including TVs replying from another port.
     func startDiscovery() {
         guard discovery == nil else { return }
         discoveredDevices.removeAll()
         discoveryError = nil
-        // A direct description request works even when SSDP multicast is unavailable.
+        examined.removeAll()
+        searchBegan = .now
+        // A direct description request works even when nothing answers the search.
         discoverSaved()
         discovery = Task {
             let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
             guard fd >= 0 else { discoveryError = DLNAError.unavailable.localizedDescription; return }
             defer { close(fd) }
-            var destination = sockaddr_in()
-            destination.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            destination.sin_family = sa_family_t(AF_INET)
-            destination.sin_port = UInt16(1900).bigEndian
-            destination.sin_addr.s_addr = inet_addr("239.255.255.250")
             var tick = 0
+            var waiting = [sockaddr_in]()
+            var reached = false
             var buffer = [UInt8](repeating: 0, count: 8192)
             while !Task.isCancelled {
-                if tick % 100 == 0 {
+                // The TV or the viewer's permission may come a little later.
+                if tick % (discoveredDevices.isEmpty ? 50 : 100) == 0 {
                     // The saved TV may have been waking up when first asked.
                     if tick > 0 { discoverSaved() }
-                    for target in ["device:MediaRenderer:1", "service:AVTransport:1"] {
-                        let query = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 3\r\nST: urn:schemas-upnp-org:\(target)\r\n\r\n"
-                        let count = withUnsafePointer(to: &destination) { address in
-                            address.withMemoryRebound(to: sockaddr.self, capacity: 1) { ptr in
-                                sendto(fd, query, query.utf8.count, MSG_DONTWAIT, ptr, socklen_t(MemoryLayout<sockaddr_in>.size))
-                            }
-                        }
-                        if count < 0 { discoveryError = DLNAError.unavailable.localizedDescription }
-                    }
+                    waiting = targets()
+                    reached = false
                 }
-                for _ in 0..<16 {
+                if !waiting.isEmpty {
+                    for target in waiting.prefix(64) where Self.ask(target, from: fd) { reached = true }
+                    waiting.removeFirst(min(64, waiting.count))
+                    if waiting.isEmpty { discoveryError = reached ? nil : DLNAError.unavailable.localizedDescription }
+                }
+                for _ in 0..<32 {
                     var source = sockaddr_in()
                     var size = socklen_t(MemoryLayout<sockaddr_in>.size)
                     let count = withUnsafeMutablePointer(to: &source) { address in
@@ -290,10 +356,31 @@ final class DLNAService {
                         discover(url)
                     }
                 }
+                examineNext()
                 tick += 1
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }
+    }
+
+    /// Asks one address for a player, and a single device for anything it has:
+    /// on LG webOS only an unrelated service answers a direct question. It also
+    /// ignores one that does not name the multicast address as its host.
+    private static func ask(_ target: sockaddr_in, from fd: Int32) -> Bool {
+        var target = target
+        let everyone = target.sin_addr.s_addr == inet_addr(multicast)
+        var sent = false
+        for type in ["urn:schemas-upnp-org:device:MediaRenderer:1",
+                     everyone ? "urn:schemas-upnp-org:service:AVTransport:1" : "upnp:rootdevice"] {
+            let query = "M-SEARCH * HTTP/1.1\r\nHOST: \(multicast):1900\r\nMAN: \"ssdp:discover\"\r\nMX: \(everyone ? 3 : 1)\r\nST: \(type)\r\n\r\n"
+            let count = withUnsafePointer(to: &target) { address in
+                address.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    sendto(fd, query, query.utf8.count, MSG_DONTWAIT, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if count >= 0 { sent = true }
+        }
+        return sent
     }
 
     static func location(_ message: String) -> URL? {
@@ -313,17 +400,56 @@ final class DLNAService {
         guard pending[url] == nil, !discoveredDevices.contains(where: { $0.location == url.absoluteString }) else { return }
         pending[url] = Task {
             defer { if !Task.isCancelled { pending[url] = nil } }
-            guard let device = try? await describe(url), !Task.isCancelled else { return }
-            if let saved, !Self.matches(device, saved: saved) { return }
-            discoveryError = nil
-            discoveredDevices.removeAll { $0.id == device.id }
-            discoveredDevices.append(device)
+            do {
+                let root = try await description(at: url)
+                guard !Task.isCancelled else { return }
+                if let device = try? Self.renderer(in: root, at: url) {
+                    if let saved, !Self.matches(device, saved: saved) { return }
+                    add(device)
+                } else if saved == nil, Self.mayBeTV(root) { consider(url) }
+            } catch let error as URLError where error.code != .cannotConnectToHost {
+                // It does not answer after all.
+            } catch {
+                if saved == nil, !Task.isCancelled { consider(url) }
+            }
+        }
+    }
+
+    private func add(_ device: CastDevice) {
+        discoveryError = nil
+        discoveredDevices.removeAll { $0.id == device.id }
+        discoveredDevices.append(device)
+    }
+
+    private func consider(_ url: URL) {
+        guard let host = url.host, examined.insert(host).inserted else { return }
+        candidates.append(host)
+    }
+
+    /// Looks for a player on the ports of one device at a time, since the open
+    /// connections of an app are limited.
+    private func examineNext() {
+        guard examination == nil, !candidates.isEmpty else { return }
+        let host = candidates.removeFirst()
+        // Known already, or the saved TV, which is located when it is chosen.
+        guard !discoveredDevices.contains(where: { $0.host == host }),
+              savedRenderer?["url"].flatMap(URL.init(string:))?.host != host,
+              let url = Self.address(host) else { return }
+        examination = Task {
+            let device = try? await locate(url)
+            guard !Task.isCancelled else { return }
+            if let device { add(device) }
+            examination = nil
         }
     }
 
     func stopDiscovery() {
         discovery?.cancel()
         discovery = nil
+        searchBegan = nil
+        examination?.cancel()
+        examination = nil
+        candidates.removeAll()
         pending.values.forEach { $0.cancel() }
         pending.removeAll()
     }

@@ -6,6 +6,8 @@ final class CastingManager: ObservableObject {
     @Published private(set) var discoveredDevices: [CastDevice] = []
     @Published private(set) var connectedDevice: CastDevice?
     @Published private(set) var discoveryError: String?
+    /// A device answered the search and is being checked for a player.
+    @Published private(set) var examining = false
     @Published private(set) var title = ""
     @Published private(set) var position = 0
     @Published private(set) var duration = 0
@@ -67,6 +69,7 @@ final class CastingManager: ObservableObject {
         useRelay = defaults.bool(forKey: Self.relayKey)
         service.$discoveredDevices.assign(to: &$discoveredDevices)
         service.$discoveryError.assign(to: &$discoveryError)
+        service.$examining.assign(to: &$examining)
         background?.onEnd = { [weak self] in self?.backgroundRunEnded() }
     }
 

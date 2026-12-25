@@ -147,20 +147,40 @@ private final class Ports: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var asked = [String: Int]()
     static func serve(_ id: String?, _ name: String, at address: String) { lock.withLock { devices[address] = (id, name) } }
     static func requests(to host: String) -> Int { lock.withLock { asked[host] ?? 0 } }
+    /// Any other answer by "host:port".
+    nonisolated(unsafe) private static var pages = [String: String]()
+    nonisolated(unsafe) private static var slow = Set<String>()
+    static func slowDown(_ host: String) { lock.withLock { _ = slow.insert(host) } }
+    static func serve(page: String, at address: String) { lock.withLock { pages[address] = page } }
+    static func clear(_ host: String) {
+        lock.withLock {
+            devices = devices.filter { !$0.key.hasPrefix(host + ":") }
+            pages = pages.filter { !$0.key.hasPrefix(host + ":") }
+            asked[host] = nil
+            slow.remove(host)
+        }
+    }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
-        guard request.url!.host!.hasPrefix("slow") else { return reply() }
+        let host = request.url!.host!
+        guard host.hasPrefix("slow") || Self.lock.withLock({ Self.slow.contains(host) }) else { return reply() }
         let open = Self.lock.withLock { Self.devices["\(request.url!.host!):\(request.url!.port ?? 80)"] != nil }
         DispatchQueue.global().asyncAfter(deadline: .now() + (open ? 0.6 : 1)) { self.reply() }
     }
     private func reply() {
         let url = request.url!, host = url.host!
-        let device = Self.lock.withLock {
+        let (device, page) = Self.lock.withLock {
             Self.asked[host, default: 0] += 1
-            return Self.devices["\(host):\(url.port ?? 80)"]
+            return (Self.devices["\(host):\(url.port ?? 80)"], Self.pages["\(host):\(url.port ?? 80)"])
+        }
+        if let page {
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(page.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
         }
         guard let device else {
             client?.urlProtocol(self, didFailWithError: URLError(host.hasPrefix("off") ? .timedOut : .cannotConnectToHost))
@@ -228,6 +248,144 @@ final class SavedTVTests {
         let start = ContinuousClock.now
         #expect(try await service.locate(URL(string: "http://slow.test")!).id == "uuid:mine")
         #expect(start.duration(to: .now) < .seconds(9))
+    }
+}
+
+/// A device on this computer that answers discovery questions sent to it.
+private final class Responder: @unchecked Sendable {
+    let target: sockaddr_in
+    private let source: DispatchSourceRead
+
+    init(_ answer: @escaping @Sendable (String) -> String?) {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        var address = DLNAService.target("127.0.0.1", port: 0)
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                precondition(bind(fd, $0, size) == 0 && getsockname(fd, $0, &size) == 0)
+            }
+        }
+        target = address
+        source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global())
+        source.setEventHandler {
+            var buffer = [UInt8](repeating: 0, count: 2048), sender = sockaddr_in()
+            var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+            withUnsafeMutablePointer(to: &sender) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    let count = recvfrom(fd, &buffer, buffer.count, 0, $0, &size)
+                    guard count > 0, let reply = answer(String(decoding: buffer.prefix(count), as: UTF8.self)) else { return }
+                    sendto(fd, reply, reply.utf8.count, 0, $0, size)
+                }
+            }
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+    }
+    deinit { source.cancel() }
+
+    /// Like an LG webOS TV: only a service that has nothing to do with DLNA
+    /// answers a direct question, and only one worded like a multicast search.
+    static func otherService(at location: String) -> Responder {
+        Responder { question in
+            guard question.hasPrefix("M-SEARCH"), question.contains("HOST: 239.255.255.250:1900\r\n"),
+                  question.contains("ST: upnp:rootdevice\r\n") else { return nil }
+            return "HTTP/1.1 200 OK\r\nLOCATION: \(location)\r\nST: upnp:rootdevice\r\n\r\n"
+        }
+    }
+}
+
+// These share one address, so they take turns.
+@MainActor @Suite(.serialized)
+final class SearchTests {
+    private let suite = UUID().uuidString
+    init() { Ports.clear("127.0.0.1") }
+    deinit { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+    private func service(asking targets: [sockaddr_in]) -> DLNAService {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Ports.self]
+        return DLNAService(session: URLSession(configuration: config), defaults: UserDefaults(suiteName: suite)!) { targets }
+    }
+
+    private func waitFor(at location: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
+        for _ in 0..<250 where !condition() { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(condition(), sourceLocation: location)
+    }
+
+    @Test func everyAddressOfTheHomeNetworkIsAsked() {
+        let home = DLNAService.neighbours(of: 0xC0A80114, mask: 0xFFFFFF00) // 192.168.1.20
+        #expect(home.count == 253 && home.first == 0xC0A80101 && home.last == 0xC0A801FE && !home.contains(0xC0A80114))
+        // A hotspot is smaller. In a large network only the nearest are asked.
+        #expect(DLNAService.neighbours(of: 0xAC140A02, mask: 0xFFFFFFF0).count == 13)
+        let office = DLNAService.neighbours(of: 0x0A010203, mask: 0xFFFF0000)
+        #expect(office.count == 253 && office.first == 0x0A010201)
+        #expect(DLNAService.neighbours(of: 0x0A010203, mask: 0xFFFFFFFF).isEmpty)
+    }
+
+    @Test func tvIsFoundThroughItsOtherService() async throws {
+        Ports.serve(page: "status=ok", at: "127.0.0.1:9080")
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let tv = Responder.otherService(at: "http://127.0.0.1:9080")
+        let service = service(asking: [tv.target])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await waitFor { !service.discoveredDevices.isEmpty }
+        #expect(service.discoveredDevices.map(\.id) == ["uuid:mine"])
+        #expect(service.discoveredDevices.first?.location == "http://127.0.0.1:1473")
+        try await waitFor { !service.examining }
+        #expect(service.discoveryError == nil)
+    }
+
+    @Test func tvThatDescribesAnotherServiceIsFound() async throws {
+        Ports.serve(page: "<root><device><deviceType>urn:dial-multiscreen-org:service:dial:1</deviceType><manufacturer>Any</manufacturer></device></root>", at: "127.0.0.1:1398")
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let tv = Responder.otherService(at: "http://127.0.0.1:1398/")
+        let service = service(asking: [tv.target])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await waitFor { service.discoveredDevices.first?.id == "uuid:mine" }
+    }
+
+    // A lamp or a router says what it is. Its ports are none of our business.
+    @Test func otherDevicesAreLeftAlone() async throws {
+        Ports.serve(page: "<root><device><deviceType>urn:schemas-upnp-org:device:Basic:1</deviceType><manufacturer>Lamps</manufacturer></device></root>", at: "127.0.0.1:80")
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let lamp = Responder.otherService(at: "http://127.0.0.1:80/description.xml")
+        let service = service(asking: [lamp.target])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await waitFor { Ports.requests(to: "127.0.0.1") > 0 }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(Ports.requests(to: "127.0.0.1") == 1 && service.discoveredDevices.isEmpty && !service.examining)
+    }
+
+    // On a real TV it takes over five seconds to find the player's port.
+    @Test func savedTVIsFoundAtItsNewAddress() async throws {
+        Ports.slowDown("127.0.0.1")
+        Ports.serve(page: "status=ok", at: "127.0.0.1:9080")
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let tv = Responder.otherService(at: "http://127.0.0.1:9080")
+        let service = service(asking: [tv.target])
+        service.remember(CastDevice(uuid: "uuid:mine", name: "TV", modelName: "", host: "", port: 80, type: .dlna,
+                                    location: "http://off-moved.test:1519/", controlURL: nil))
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        #expect(try await service.locateSaved().location == "http://127.0.0.1:1473")
+    }
+
+    // Without the multicast permission that one question always fails on iPhone.
+    @Test func searchIsUnavailableOnlyIfNobodyCanBeAsked() async throws {
+        let refused = DLNAService.target("127.0.0.1", port: 0)
+        let blocked = service(asking: [refused])
+        blocked.startDiscovery()
+        defer { blocked.stopDiscovery() }
+        try await waitFor { blocked.discoveryError != nil }
+        let quiet = Responder { _ in nil }
+        let partly = service(asking: [refused, quiet.target])
+        partly.startDiscovery()
+        defer { partly.stopDiscovery() }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(partly.discoveryError == nil)
     }
 }
 

@@ -36,10 +36,10 @@ struct CastingDevicePicker: View {
                     }
                     if saved == nil && others.isEmpty {
                         VStack(spacing: 12) {
-                            if delayed || manager.discoveryError != nil {
+                            if delayed && !manager.examining || manager.discoveryError != nil {
                                 Image(systemName: "tv.slash").font(.largeTitle)
                                 Text(manager.discoveryError == nil ? String(localized: "No TVs found") : String(localized: "Can’t search for TVs")).font(.headline)
-                                Text(String(localized: "Automatic search may be unavailable. Connect manually once to save this TV. Check Local Network access if it does not appear next time."))
+                                Text(String(localized: "Check that your TV is on and on the same Wi-Fi, and that Local Network access is allowed. Some TVs can only be connected manually."))
                                     .font(.footnote).foregroundStyle(LiquidTheme.muted).multilineTextAlignment(.center)
                                 Button(String(localized: "Search again")) {
                                     manager.stopScanning()
@@ -135,6 +135,8 @@ struct CastingDevicePicker: View {
         }
         loading = true
         manualError = nil
+        // Leave the app's limited number of connections to this one TV.
+        manager.stopScanning()
         task = Task {
             defer { loading = false }
             do {
@@ -142,7 +144,11 @@ struct CastingDevicePicker: View {
                 guard !Task.isCancelled else { return }
                 manager.connect(to: device)
                 dismiss()
-            } catch { manualError = error.localizedDescription }
+            } catch {
+                guard !Task.isCancelled else { return }
+                manualError = error.localizedDescription
+                manager.startScanning()
+            }
         }
     }
 }

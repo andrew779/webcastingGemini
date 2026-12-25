@@ -117,7 +117,7 @@
 "Hide others" = "收起其他来源";
 "Only clips or possible ads found. Start the episode on the page or check Other sources." = "目前只发现短片或疑似广告。请在网页播放正片，或展开其他来源。";
 "Forget TV" = "忘记电视";
-"Automatic search may be unavailable. Connect manually once to save this TV. Check Local Network access if it does not appear next time." = "自动搜索可能不可用。手动连接一次即可保存电视。若下次未出现，请检查本地网络权限。";
+"Check that your TV is on and on the same Wi-Fi, and that Local Network access is allowed. Some TVs can only be connected manually." = "请确认电视已开机、连着同一个 Wi-Fi，并且已允许本 App 访问本地网络。有些电视只能手动连接。";
 "No request reached the relay (716). Check Wi-Fi and keep this app open." = "中转未收到电视请求（716）。请检查 Wi-Fi 并保持 App 在前台。";
 "Video source returned HTTP %d (716). Reload the page and play the episode again." = "视频源返回 HTTP %d（716）。请刷新网页并重新播放该集。";
 "Relay could not read the video (716). Reload the page or try another source." = "中转无法读取视频（716）。请刷新网页或更换视频源。";

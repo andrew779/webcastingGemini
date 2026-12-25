@@ -540,26 +540,33 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     private static func findLANIP(receiver: String?) -> String? {
         var target = in_addr()
         let hasTarget = receiver.map { inet_pton(AF_INET, $0, &target) == 1 } ?? false
-        var first: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&first) == 0, first != nil else { return nil }
-        defer { freeifaddrs(first) }
-        var cursor = first
         var fallback: String?
+        for item in LocalNetwork.interfaces() {
+            let host = String(cString: inet_ntoa(in_addr(s_addr: item.address.bigEndian)))
+            if hasTarget && (item.address & item.mask) == (target.s_addr.bigEndian & item.mask) { return host }
+            if fallback == nil || item.name == "en0" { fallback = host }
+        }
+        return fallback
+    }
+}
+
+nonisolated enum LocalNetwork {
+    /// The IPv4 networks this device is on over Wi-Fi or a cable, never cellular.
+    static func interfaces() -> [(name: String, address: UInt32, mask: UInt32)] {
+        var first: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&first) == 0, first != nil else { return [] }
+        defer { freeifaddrs(first) }
+        var found = [(name: String, address: UInt32, mask: UInt32)]()
+        var cursor = first
         while let node = cursor {
             let item = node.pointee
             cursor = item.ifa_next
-            guard String(cString: item.ifa_name).hasPrefix("en"),
-                  item.ifa_flags & UInt32(IFF_UP) != 0,
-                  let addr = item.ifa_addr, addr.pointee.sa_family == AF_INET,
-                  let mask = item.ifa_netmask else { continue }
-            var ip = UnsafeRawPointer(addr).load(as: sockaddr_in.self).sin_addr
-            let bits = UnsafeRawPointer(mask).load(as: sockaddr_in.self).sin_addr.s_addr
-            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-            guard inet_ntop(AF_INET, &ip, &text, socklen_t(text.count)) != nil else { continue }
-            let host = String(cString: text)
-            if hasTarget && (ip.s_addr & bits) == (target.s_addr & bits) { return host }
-            if fallback == nil || String(cString: item.ifa_name) == "en0" { fallback = host }
+            let name = String(cString: item.ifa_name)
+            guard name.hasPrefix("en"), item.ifa_flags & UInt32(IFF_UP) != 0,
+                  let address = item.ifa_addr, address.pointee.sa_family == AF_INET, let mask = item.ifa_netmask else { continue }
+            found.append((name, UnsafeRawPointer(address).load(as: sockaddr_in.self).sin_addr.s_addr.bigEndian,
+                          UnsafeRawPointer(mask).load(as: sockaddr_in.self).sin_addr.s_addr.bigEndian))
         }
-        return fallback
+        return found
     }
 }
