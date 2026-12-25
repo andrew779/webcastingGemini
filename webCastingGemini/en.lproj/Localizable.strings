@@ -143,3 +143,6 @@
 "To use it again, you’ll need to find it or enter its IP address." = "To use it again, you’ll need to find it or enter its IP address.";
 "Enter your TV’s IP address or its full description URL." = "Enter your TV’s IP address or its full description URL.";
 "Enter an IP address such as 192.168.1.20, or a full URL." = "Enter an IP address such as 192.168.1.20, or a full URL.";
+"Connecting to %@" = "Connecting to %@";
+"Paused on %@" = "Paused on %@";
+"Playing on %@" = "Playing on %@";

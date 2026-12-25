@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 final class CastingManager: ObservableObject {
-    static let shared = CastingManager()
+    static let shared = CastingManager(background: systemBackgroundRun())
     @Published private(set) var discoveredDevices: [CastDevice] = []
     @Published private(set) var connectedDevice: CastDevice?
     @Published private(set) var discoveryError: String?
@@ -36,9 +36,13 @@ final class CastingManager: ObservableObject {
     /// What the TV was told to load through the relay.
     private var relayed: (url: URL, command: DLNACommand)?
     private var inBackground = false
-    /// Set from leaving the app until the TV is known to read again. iOS suspends
-    /// the relay within seconds. The TV then plays on from its buffer, pauses by
-    /// itself and does not reconnect when the app is back.
+    private var progress = CastProgress()
+    /// When the TV was last asked for its state. The app does so every second,
+    /// unless it is suspended.
+    private var polled: ContinuousClock.Instant?
+    /// Set from leaving the app until the TV is known to read again. Without a
+    /// background run, iOS suspends the relay within seconds. The TV then plays on
+    /// from its buffer, pauses by itself and does not reconnect when the app is back.
     private var absence: (playing: Bool, position: Int, left: Date, returned: ContinuousClock.Instant?)?
     @Published var error: String?
 
@@ -48,19 +52,22 @@ final class CastingManager: ObservableObject {
     private let service: DLNAService
     private let relay: VideoProxyServer
     private let defaults: UserDefaults
+    private let background: BackgroundRun?
     private let pollInterval: Duration
     private var poll: Task<Void,Never>?
     private var operation: Task<Void,Never>?
     private var revision = UUID()
 
-    init(service: DLNAService = .shared, relay: VideoProxyServer = .shared, defaults: UserDefaults = .standard, pollInterval: Duration = .seconds(1)) {
+    init(service: DLNAService = .shared, relay: VideoProxyServer = .shared, defaults: UserDefaults = .standard, background: BackgroundRun? = nil, pollInterval: Duration = .seconds(1)) {
         self.service = service
         self.relay = relay
         self.defaults = defaults
+        self.background = background
         self.pollInterval = pollInterval
         useRelay = defaults.bool(forKey: Self.relayKey)
         service.$discoveredDevices.assign(to: &$discoveredDevices)
         service.$discoveryError.assign(to: &$discoveryError)
+        background?.onEnd = { [weak self] in self?.backgroundRunEnded() }
     }
 
     func startScanning() { service.startDiscovery() }
@@ -100,6 +107,7 @@ final class CastingManager: ObservableObject {
 
     private func reset() {
         invalidate()
+        background?.finish(success: error == nil)
         if let streamURL { relay.removeStream(streamURL) }
         if let seekURL { relay.removeStream(seekURL) }
         seekURL = nil
@@ -137,9 +145,32 @@ final class CastingManager: ObservableObject {
         title = video.displayTitle
         if video.startTime >= 1 { startPosition = Int(video.startTime) }
         connectedDevice?.state = .connecting
+        if viaRelay { keepRunning() }
         let mime = video.quality == "HLS" ? "application/vnd.apple.mpegurl" : (video.quality == "MP4" ? "video/mp4" : nil)
         let length = video.metadata?.duration.flatMap { (0..<8640000).contains($0) ? Int($0) : nil }
         perform(.load(video.url, title: title, mime: mime, duration: length), replacing: replacing, relayVideo: viaRelay ? video : nil)
+    }
+
+    /// Asks iOS to let the relay go on once the app has left the screen.
+    private func keepRunning() {
+        guard let background, !inBackground, !background.isActive else { return }
+        progress = CastProgress()
+        background.start(title: title, detail: runDetail)
+    }
+
+    private var runDetail: String {
+        let name = connectedDevice?.name ?? ""
+        switch connectedDevice?.state {
+        case .playing: return String(format: String(localized: "Playing on %@"), name)
+        case .paused: return String(format: String(localized: "Paused on %@"), name)
+        default: return String(format: String(localized: "Connecting to %@"), name)
+        }
+    }
+
+    /// From here on, it is as if the app had been left without a background run.
+    private func backgroundRunEnded() {
+        guard inBackground, relaying, isCasting else { return }
+        absence = (connectedDevice?.state != .paused, position, .now, nil)
     }
 
     func appLeft(at time: Date = .now) {
@@ -149,14 +180,21 @@ final class CastingManager: ObservableObject {
     }
 
     /// Also called when the app was only covered briefly, as by Control Center.
-    func appReturned() {
+    func appReturned(at time: ContinuousClock.Instant = .now) {
         guard inBackground else { return }
         inBackground = false
+        // The relay was never interrupted. Some devices suspend a locked app even
+        // during a background run, but then the TV was not asked for a while.
+        if background?.isActive == true, let polled, time - polled < .seconds(15) {
+            absence = nil
+            return
+        }
         relay.restart()
         guard let left = absence?.left else { return }
         absence?.returned = .now
         // Nobody expects the TV to start by itself after such a long time.
         if left.timeIntervalSinceNow < -1800 { absence?.playing = false }
+        if absence?.playing == true { keepRunning() }
     }
 
     /// The TV paused or gave up and has no way to go on reading.
@@ -167,6 +205,7 @@ final class CastingManager: ObservableObject {
 
     func play() {
         absence?.playing = true
+        if relaying { keepRunning() }
         if !busy, cutOff, reopen(at: position, paused: false) { return }
         perform(.play)
     }
@@ -412,6 +451,7 @@ final class CastingManager: ObservableObject {
             var responded = false
             while !Task.isCancelled {
                 guard let self, revision == token else { return }
+                polled = .now
                 var unloaded = false
                 do {
                     let info = try await service.send(.transport, to: device)
@@ -423,7 +463,7 @@ final class CastingManager: ObservableObject {
                         // Without the relay, an LG unloads the video after some
                         // minutes. Keep the episode ready, but leave it to the
                         // viewer to start it: the TV may be in other use by now.
-                        if let left = absence?.position, connectedDevice?.state != .buffering, position < duration - 10 {
+                        if let left = absence?.position, background?.isActive != true, connectedDevice?.state != .buffering, position < duration - 10 {
                             unloaded = true
                             // It may have reported 0 already while it was stopping.
                             position = max(position, left)
@@ -493,6 +533,10 @@ final class CastingManager: ObservableObject {
                             }
                         }
                     }
+                    if relaying, !unloaded {
+                        if isPlaying { progress.play(to: position, of: duration) }
+                        background?.update(progress: progress.value, detail: runDetail)
+                    }
                     // An LG can stop reading and moving although it reports PLAYING.
                     // Only loading the video again helps, so continue from there.
                     if still >= 12, hasAdvanced, position < duration - 10, reopen(at: position) { return }
@@ -509,7 +553,10 @@ final class CastingManager: ObservableObject {
                     // Keep the session and its relayed stream: the TV can go on
                     // reading while its control service is briefly silent.
                     if failures >= 3 { reconnecting = true }
-                    if failures >= 20 { keepsAwake = false }
+                    if failures >= 20 {
+                        keepsAwake = false
+                        background?.finish(success: false)
+                    }
                 }
                 attempts += 1
                 try? await Task.sleep(for: pollInterval)

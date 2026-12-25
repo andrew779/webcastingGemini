@@ -143,3 +143,6 @@
 "To use it again, you’ll need to find it or enter its IP address." = "以后再用时，需要重新搜索或输入它的 IP 地址。";
 "Enter your TV’s IP address or its full description URL." = "输入电视的 IP 地址，或完整的设备描述地址。";
 "Enter an IP address such as 192.168.1.20, or a full URL." = "请输入 IP 地址（例如 192.168.1.20）或完整网址。";
+"Connecting to %@" = "正在连接%@";
+"Paused on %@" = "已在%@上暂停";
+"Playing on %@" = "正在%@上播放";

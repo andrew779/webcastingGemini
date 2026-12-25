@@ -11,6 +11,10 @@
 	<array>
 		<string>audio</string>
 	</array>
+    <key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>$(PRODUCT_BUNDLE_IDENTIFIER).cast.*</string>
+	</array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>We need access to your local network to discover and cast videos to TV devices.</string>
     <key>NSBonjourServices</key>

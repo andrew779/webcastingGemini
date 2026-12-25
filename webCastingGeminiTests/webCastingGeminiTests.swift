@@ -367,11 +367,42 @@ private final class FakeTV: @unchecked Sendable {
     }
 }
 
+/// Stands in for iOS, which grants a request a moment later or not at all.
+@MainActor
+private final class FakeRun: BackgroundRun {
+    var isActive = false
+    var onEnd: (() -> Void)?
+    var refuses = false
+    private(set) var starts = [String]()
+    private(set) var ends = [Bool]()
+    private(set) var progress = [Double]()
+    private(set) var detail = ""
+    func start(title: String, detail: String) {
+        starts.append(title)
+        self.detail = detail
+        isActive = !refuses
+    }
+    func update(progress: Double, detail: String) {
+        guard isActive else { return }
+        self.progress.append(progress)
+        self.detail = detail
+    }
+    func finish(success: Bool) {
+        guard isActive else { return }
+        isActive = false
+        ends.append(success)
+    }
+    func expire() {
+        isActive = false
+        onEnd?()
+    }
+}
+
 @MainActor
 struct RelaySessionTests {
-    private func manager(_ tv: FakeTV) -> CastingManager {
+    private func manager(_ tv: FakeTV, background: BackgroundRun? = nil) -> CastingManager {
         let service = DLNAService(session: FakeNetwork.session, defaults: UserDefaults(suiteName: UUID().uuidString)!)
-        let manager = CastingManager(service: service, relay: VideoProxyServer(upstream: FakeNetwork.session), pollInterval: .milliseconds(10))
+        let manager = CastingManager(service: service, relay: VideoProxyServer(upstream: FakeNetwork.session), background: background, pollInterval: .milliseconds(10))
         manager.connect(to: tv.device)
         return manager
     }
@@ -542,9 +573,11 @@ struct RelaySessionTests {
         manager.cast(episode("suspended-source.test", lengths: (900, 900)), relay: true)
         try await waitFor { manager.canSeek && manager.position > 5 }
         manager.appLeft()
-        tv.moveWithRemote(to: "00:10:00")
         tv.afterPlay("PAUSED_PLAYBACK")
         try await waitFor { manager.connectedDevice?.state == .paused }
+        // Only now, since the position would move on while it plays.
+        tv.moveWithRemote(to: "00:10:00")
+        try await waitFor { manager.position == 600 }
         try await Task.sleep(for: .milliseconds(100))
         #expect(tv.loaded.count == 1)
         manager.appReturned()
@@ -679,6 +712,151 @@ struct RelaySessionTests {
         tv.afterPlay("PAUSED_PLAYBACK")
         try await waitFor { tv.loaded.count == 2 && manager.isPlaying }
         manager.stop()
+    }
+
+    /// The phone feeds the TV only when it relays, so only then it has to go on.
+    @Test func onlyARelayedCastRunsInTheBackground() async throws {
+        let tv = FakeTV("run.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let run = FakeRun()
+        let manager = manager(tv, background: run)
+        let video = episode("run-source.test", lengths: (900, 900))
+        manager.cast(video)
+        try await waitFor { manager.isPlaying && manager.canSeek }
+        #expect(run.starts.isEmpty)
+        manager.cast(video, relay: true)
+        // It is requested at once, as the viewer may lock the phone right away.
+        #expect(run.starts == ["Episode"])
+        try await waitFor { manager.canSeek && manager.position > 5 && run.progress.count > 3 }
+        #expect(run.progress == run.progress.sorted() && run.progress.last! > 0 && run.detail.contains("TV"))
+        let playing = run.detail
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused && !manager.busy && run.detail != playing }
+        manager.stop()
+        try await waitFor { !manager.isCasting }
+        #expect(run.ends == [true] && run.starts.count == 1)
+    }
+
+    @Test func failedCastEndsTheBackgroundRun() async throws {
+        let tv = FakeTV("runfail.test")
+        tv.refusePlay("716")
+        let run = FakeRun()
+        let manager = manager(tv, background: run)
+        manager.cast(episode("runfail-source.test"), relay: true)
+        try await waitFor { manager.error != nil && !manager.isCasting }
+        #expect(run.ends == [false])
+    }
+
+    /// While the app is kept running, the TV's reports mean what they always mean.
+    @Test func castGoesOnUndisturbedInTheBackground() async throws {
+        let tv = FakeTV("locked.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let run = FakeRun()
+        let manager = manager(tv, background: run)
+        manager.cast(episode("locked-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        manager.appLeft()
+        let before = manager.position
+        try await waitFor { manager.position > before + 5 }
+        // The viewer pauses with the TV's remote and looks at the app later.
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        manager.appReturned()
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.loaded.count == 1 && manager.connectedDevice?.state == .paused && run.starts.count == 1)
+        // Then stops it with the remote while the phone is locked.
+        manager.appLeft()
+        tv.afterPlay("STOPPED")
+        try await waitFor { !manager.isCasting }
+        #expect(run.ends == [true] && !manager.keepsAwake && manager.error == nil)
+    }
+
+    /// iOS may take the permission back. Then it is as if there had been none.
+    @Test func episodeContinuesAfterTheBackgroundRunWasEnded() async throws {
+        let tv = FakeTV("expired.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let run = FakeRun()
+        let manager = manager(tv, background: run)
+        manager.cast(episode("expired-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        manager.appLeft(at: .now - 3600)
+        tv.moveWithRemote(to: "00:10:00")
+        try await waitFor { manager.position >= 600 }
+        run.expire()
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        #expect(tv.loaded.count == 1 && run.starts.count == 1)
+        manager.appReturned()
+        // The hour counts from when the relay ended, so it still continues. The
+        // next time the phone is locked, it can go on in the background again.
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying && manager.position > 600 }
+        #expect(run.starts.count == 2 && run.isActive && manager.error == nil)
+        manager.stop()
+    }
+
+    /// Some devices stop the app when locked although iOS never ended the run.
+    @Test func silentSuspensionIsNoticedOnReturn() async throws {
+        let tv = FakeTV("frozenapp.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let run = FakeRun()
+        let manager = manager(tv, background: run)
+        manager.cast(episode("frozenapp-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        manager.appLeft()
+        tv.afterPlay("PAUSED_PLAYBACK")
+        manager.appReturned(at: .now + .seconds(120))
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying }
+        #expect(manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func refusedBackgroundRunIsRequestedAgainByTheViewer() async throws {
+        let tv = FakeTV("refused.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let run = FakeRun()
+        run.refuses = true
+        let manager = manager(tv, background: run)
+        manager.cast(episode("refused-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        #expect(run.starts.count == 1 && manager.isPlaying && manager.error == nil)
+        run.refuses = false
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused && !manager.busy }
+        #expect(run.starts.count == 1)
+        manager.play()
+        #expect(run.starts.count == 2 && run.isActive)
+        // A TV that stays unreachable must not drain the phone.
+        try await waitFor { manager.isPlaying && !manager.busy }
+        tv.setOnline(false)
+        try await waitFor { !run.isActive }
+        #expect(run.ends == [false] && manager.isCasting)
+        manager.disconnect()
+    }
+
+    /// iOS ends work that seems to stand still, also after a jump back.
+    @Test func progressAlwaysMovesForward() {
+        var progress = CastProgress()
+        for second in 600...1200 { progress.play(to: second, of: 1800) }
+        #expect(abs(progress.value - 1200.0 / 1800) < 0.0001)
+        var last = progress.value
+        progress.play(to: 0, of: 1800)
+        #expect(progress.value == last)
+        var advances = 0
+        for second in 1...1700 {
+            progress.play(to: second, of: 1800)
+            if progress.value > last, progress.value < 1 { advances += 1 }
+            last = progress.value
+        }
+        #expect(advances == 1700)
+        progress.play(to: 1800, of: 1800)
+        #expect(abs(progress.value - 1) < 0.0001)
+        progress.play(to: 5, of: 0)
+        #expect(abs(progress.value - 1) < 0.0001)
     }
 
     @Test func loadingOnAnLGIsNotAnOutage() async throws {
