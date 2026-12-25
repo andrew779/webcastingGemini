@@ -78,12 +78,11 @@ struct PlaybackDock: View {
                     Text(remote && !dlna.hasPosition ? "--:--" : clock(shown))
                     Slider(value: Binding(get: {
                         min(shown, max(1, duration))
-                    }, set: { scrubber.move(to: $0) }), in: 0...max(1, duration)) { editing in
-                        if !editing { release() }
-                    }
-                    // Since iOS 26, a drag that begins beside the thumb moves it but
-                    // never reports its end. Once the finger is gone and the thumb
-                    // has come to rest, finish the drag here.
+                    }, set: { scrubber.move(to: $0) }), in: 0...max(1, duration))
+                    // Slider's own end event is unreliable: iOS 27 sends it with
+                    // every movement, and iOS 26 never does for a drag that begins
+                    // beside the thumb. So the drag ends here, once the finger is
+                    // gone and the thumb has come to rest.
                     .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, state, _ in state = true })
                     .task(id: [scrubber.preview, touching ? 1 : 0]) {
                         guard scrubber.preview != nil, !touching else { return }

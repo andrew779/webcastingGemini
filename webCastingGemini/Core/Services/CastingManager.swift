@@ -31,7 +31,15 @@ final class CastingManager: ObservableObject {
     private var seeksNatively = false
     /// The TV was seen playing on, so a position that stands still is a fault.
     private var hasAdvanced = false
-    @Published var useRelay = false
+    @Published var useRelay: Bool { didSet { defaults.set(useRelay, forKey: Self.relayKey) } }
+    private static let relayKey = "playback.useRelay"
+    /// What the TV was told to load through the relay.
+    private var relayed: (url: URL, command: DLNACommand)?
+    private var inBackground = false
+    /// Set from leaving the app until the TV is known to read again. iOS suspends
+    /// the relay within seconds. The TV then plays on from its buffer, pauses by
+    /// itself and does not reconnect when the app is back.
+    private var absence: (playing: Bool, position: Int, left: Date, returned: ContinuousClock.Instant?)?
     @Published var error: String?
 
     var isCasting: Bool { connectedDevice.map { $0.state != .connected } ?? false }
@@ -39,15 +47,18 @@ final class CastingManager: ObservableObject {
     var canSeek: Bool { seekAllowed && hasPosition && duration > 0 && !busy }
     private let service: DLNAService
     private let relay: VideoProxyServer
+    private let defaults: UserDefaults
     private let pollInterval: Duration
     private var poll: Task<Void,Never>?
     private var operation: Task<Void,Never>?
     private var revision = UUID()
 
-    init(service: DLNAService = .shared, relay: VideoProxyServer = .shared, pollInterval: Duration = .seconds(1)) {
+    init(service: DLNAService = .shared, relay: VideoProxyServer = .shared, defaults: UserDefaults = .standard, pollInterval: Duration = .seconds(1)) {
         self.service = service
         self.relay = relay
+        self.defaults = defaults
         self.pollInterval = pollInterval
+        useRelay = defaults.bool(forKey: Self.relayKey)
         service.$discoveredDevices.assign(to: &$discoveredDevices)
         service.$discoveryError.assign(to: &$discoveryError)
     }
@@ -71,7 +82,7 @@ final class CastingManager: ObservableObject {
             switch info["CurrentTransportState"] {
             case "PLAYING": connectedDevice?.state = .playing
             case "PAUSED_PLAYBACK": connectedDevice?.state = .paused
-            case "TRANSITIONING": connectedDevice?.state = .buffering
+            case "TRANSITIONING", "LG_TRANSITIONING": connectedDevice?.state = .buffering
             default: return
             }
             title = String(localized: "Playing on TV")
@@ -99,6 +110,8 @@ final class CastingManager: ObservableObject {
         seeksNatively = false
         hasAdvanced = false
         streamURL = nil
+        relayed = nil
+        absence = nil
         reconnecting = false
         relaying = false
         keepsAwake = false
@@ -129,32 +142,62 @@ final class CastingManager: ObservableObject {
         perform(.load(video.url, title: title, mime: mime, duration: length), replacing: replacing, relayVideo: viaRelay ? video : nil)
     }
 
-    func play() { perform(.play) }
-    func pause() { perform(.pause) }
+    func appLeft(at time: Date = .now) {
+        inBackground = true
+        guard relaying, isCasting else { return }
+        absence = (connectedDevice?.state != .paused || absence?.playing == true, position, time, nil)
+    }
+
+    /// Also called when the app was only covered briefly, as by Control Center.
+    func appReturned() {
+        guard inBackground else { return }
+        inBackground = false
+        relay.restart()
+        guard let left = absence?.left else { return }
+        absence?.returned = .now
+        // Nobody expects the TV to start by itself after such a long time.
+        if left.timeIntervalSinceNow < -1800 { absence?.playing = false }
+    }
+
+    /// The TV paused or gave up and has no way to go on reading.
+    private var cutOff: Bool {
+        guard absence?.returned != nil, connectedDevice?.state == .paused, let relayed else { return false }
+        return !relay.isServing(relayed.url)
+    }
+
+    func play() {
+        absence?.playing = true
+        if !busy, cutOff, reopen(at: position, paused: false) { return }
+        perform(.play)
+    }
+    func pause() {
+        absence?.playing = false
+        perform(.pause)
+    }
     func stop() { perform(.stop) }
     func seek(_ seconds: Int) {
         guard canSeek else { return }
         startPosition = nil
         landing = nil
         let target = min(duration, max(0, seconds))
-        if seekURL == nil || !reopen(at: target) { perform(.seek(target)) }
+        if seekURL != nil || cutOff, reopen(at: target) { return }
+        perform(.seek(target))
     }
 
-    /// Loads a relayed episode again to continue at `target`. A TV that cannot
-    /// seek gets only the rest of the episode as a new stream: the app keeps the
-    /// full timeline, but the TV shows just the remaining part.
-    private func reopen(at target: Int) -> Bool {
-        guard let streamURL else { return false }
-        let paused = connectedDevice?.state == .paused
+    /// Loads a relayed video again to continue at `target`. A TV that cannot seek
+    /// gets only the rest of the episode as a new stream: the app keeps the full
+    /// timeline, but the TV shows just the remaining part.
+    private func reopen(at target: Int, paused: Bool? = nil) -> Bool {
+        let paused = paused ?? (connectedDevice?.state == .paused)
         landing = nil
-        if seeksNatively {
+        if let relayed, seekURL == nil, seeksNatively || absence != nil {
             startPosition = target
             position = target
             connectedDevice?.state = .connecting
-            perform(.load(streamURL, title: title, mime: "video/mp2t", duration: streamDuration), replacing: true, pauseAfterLoad: paused)
+            perform(relayed.command, replacing: true, pauseAfterLoad: paused)
             return true
         }
-        guard let (url, offset, remaining) = relay.restartStream(streamURL, at: target) else { return false }
+        guard let streamURL, let (url, offset, remaining) = relay.restartStream(streamURL, at: target) else { return false }
         if let seekURL { relay.removeStream(seekURL) }
         seekURL = url
         streamOffset = offset
@@ -221,9 +264,10 @@ final class CastingManager: ObservableObject {
         let token = revision
         busy = true
         error = nil
+        if case .load = command { absence = nil }
         operation = Task {
             var outgoing = command
-            var relayURL: URL? = seekURL
+            var relayURL: URL?
             if let video = relayVideo, case .load(_, let title, let mime, let length) = command {
                 do {
                     let url = try await relay.proxiedURL(for: video, receiver: device.host)
@@ -258,6 +302,7 @@ final class CastingManager: ObservableObject {
                             outgoing = .load(local, title: title, mime: "video/mp2t", duration: seconds)
                         }
                     }
+                    relayed = relayURL.map { ($0, outgoing) }
                 } catch {
                     guard revision == token else { return }
                     self.error = String(localized: "Relay unavailable. Check Wi-Fi or turn off relay.")
@@ -266,6 +311,12 @@ final class CastingManager: ObservableObject {
                 }
             }
             do {
+                if relayVideo == nil, relaying, case .load(let url, let title, let mime, let length) = command {
+                    let current = try await relay.address(of: url, receiver: device.host)
+                    guard revision == token else { return }
+                    relayURL = current
+                    outgoing = .load(current, title: title, mime: mime, duration: length)
+                }
                 if replacing {
                     _ = try? await service.send(.stop, to: device)
                     guard revision == token else { return }
@@ -361,6 +412,7 @@ final class CastingManager: ObservableObject {
             var responded = false
             while !Task.isCancelled {
                 guard let self, revision == token else { return }
+                var unloaded = false
                 do {
                     let info = try await service.send(.transport, to: device)
                     guard revision == token else { return }
@@ -368,6 +420,17 @@ final class CastingManager: ObservableObject {
                     case "PLAYING": connectedDevice?.state = .playing
                     case "PAUSED_PLAYBACK": connectedDevice?.state = .paused
                     case "STOPPED","NO_MEDIA_PRESENT":
+                        // Without the relay, an LG unloads the video after some
+                        // minutes. Keep the episode ready, but leave it to the
+                        // viewer to start it: the TV may be in other use by now.
+                        if let left = absence?.position, connectedDevice?.state != .buffering, position < duration - 10 {
+                            unloaded = true
+                            // It may have reported 0 already while it was stopping.
+                            position = max(position, left)
+                            absence?.playing = false
+                            connectedDevice?.state = .paused
+                            break
+                        }
                         // Some TVs report STOPPED until the first data arrives.
                         // Give up sooner once the TV has begun loading.
                         stops += 1
@@ -378,7 +441,7 @@ final class CastingManager: ObservableObject {
                             reset()
                             return
                         }
-                    case "TRANSITIONING":
+                    case "TRANSITIONING", "LG_TRANSITIONING":
                         connectedDevice?.state = .buffering
                         responded = true
                         stops = 0
@@ -387,8 +450,8 @@ final class CastingManager: ObservableObject {
                     }
                     failures = 0
                     reconnecting = false
-                    keepsAwake = relaying
-                    if isPlaying || connectedDevice?.state == .paused {
+                    keepsAwake = relaying && !unloaded
+                    if !unloaded, isPlaying || connectedDevice?.state == .paused {
                         let values = try? await service.send(.position, to: device)
                         guard revision == token else { return }
                         let elapsed = DLNACommand.seconds(values?["RelTime"])
@@ -433,6 +496,13 @@ final class CastingManager: ObservableObject {
                     // An LG can stop reading and moving although it reports PLAYING.
                     // Only loading the video again helps, so continue from there.
                     if still >= 12, hasAdvanced, position < duration - 10, reopen(at: position) { return }
+                    if let returned = absence?.returned, let url = relayed?.url {
+                        // Data can still seem to go out right after returning, so
+                        // only later data proves that the TV is reading.
+                        if relay.hasSent(url, since: returned + pollInterval * 5) { absence = nil }
+                        else if absence?.playing == true, cutOff, hasPosition, position < duration - 10,
+                                reopen(at: position, paused: false) { return }
+                    }
                 } catch {
                     guard revision == token else { return }
                     failures += 1

@@ -181,14 +181,16 @@ final class DLNAService {
                 parts.port = ports.next()
                 return parts.port == nil ? nil : parts.url
             }
-            for _ in 0..<24 {
+            // Closed ports can take a second to refuse. This many at once covers
+            // the whole range in time, and stays below iOS's limit of 256 files.
+            for _ in 0..<96 {
                 guard let next = candidate() else { break }
-                group.addTask { try? await self.describe(next, timeout: 2) }
+                group.addTask { try? await self.describe(next, timeout: 1) }
             }
             while let result = try await group.next() {
                 if let device = result, matches(device) { return device }
                 guard !Task.isCancelled, ContinuousClock.now < deadline else { break }
-                if let next = candidate() { group.addTask { try? await self.describe(next, timeout: 2) } }
+                if let next = candidate() { group.addTask { try? await self.describe(next, timeout: 1) } }
             }
             try Task.checkCancellation()
             throw DLNAError.invalidResponse

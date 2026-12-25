@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Testing
 @testable import webCastingGemini
 
@@ -140,7 +141,8 @@ struct CastingTests {
 /// Answers with a device description on chosen ports and refuses all others.
 private final class Ports: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
-    /// Description by "host:port". A host listed under "off" never answers.
+    /// Description by "host:port". A host called "off…" never answers, and one
+    /// called "slow…" takes its time, even to refuse a closed port.
     nonisolated(unsafe) private static var devices = [String: (id: String?, name: String)]()
     nonisolated(unsafe) private static var asked = [String: Int]()
     static func serve(_ id: String?, _ name: String, at address: String) { lock.withLock { devices[address] = (id, name) } }
@@ -150,6 +152,11 @@ private final class Ports: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
     override func startLoading() {
+        guard request.url!.host!.hasPrefix("slow") else { return reply() }
+        let open = Self.lock.withLock { Self.devices["\(request.url!.host!):\(request.url!.port ?? 80)"] != nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + (open ? 0.6 : 1)) { self.reply() }
+    }
+    private func reply() {
         let url = request.url!, host = url.host!
         let device = Self.lock.withLock {
             Self.asked[host, default: 0] += 1
@@ -211,6 +218,16 @@ final class SavedTVTests {
         Ports.serve("uuid:mine", "TV", at: "bare.test:1473")
         let service = service(saved: "uuid:unused", at: "http://bare.test:1/")
         #expect(try await service.locate(URL(string: "http://bare.test")!).id == "uuid:mine")
+    }
+
+    // Measured on a real network: every closed port took a second to refuse, so
+    // the search used to give up long before it reached the TV's port.
+    @Test func tvIsFoundWhenClosedPortsRefuseSlowly() async throws {
+        Ports.serve("uuid:mine", "TV", at: "slow.test:1473")
+        let service = service(saved: "uuid:unused", at: "http://slow.test:1/")
+        let start = ContinuousClock.now
+        #expect(try await service.locate(URL(string: "http://slow.test")!).id == "uuid:mine")
+        #expect(start.duration(to: .now) < .seconds(9))
     }
 }
 
@@ -368,12 +385,12 @@ struct RelaySessionTests {
         return DetectedVideo(title: "Episode", url: URL(string: "https://\(host)/ep.m3u8?token=secret")!, quality: "HLS", isPreferred: true)
     }
 
-    private func waitFor(_ condition: () -> Bool) async throws {
+    private func waitFor(at location: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
         for _ in 0..<250 {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
-        try #require(condition())
+        try #require(condition(), sourceLocation: location)
     }
 
     @Test func outageKeepsSessionAndRelayedEpisode() async throws {
@@ -513,6 +530,207 @@ struct RelaySessionTests {
         #expect(tv.seeks.last == "00:20:00")
         #expect(Set(tv.loaded).count == 1 && manager.duration == 1800 && manager.error == nil)
         manager.stop()
+    }
+
+    /// Measured on the LG: once iOS had suspended the app, the TV played on from
+    /// its buffer, paused by itself and never asked the relay again.
+    @Test func episodeContinuesAfterTheAppWasSuspended() async throws {
+        let tv = FakeTV("suspended.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let manager = manager(tv)
+        manager.cast(episode("suspended-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        manager.appLeft()
+        tv.moveWithRemote(to: "00:10:00")
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(tv.loaded.count == 1)
+        manager.appReturned()
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying && manager.position > 601 }
+        // It is still the whole episode, continued where the TV had stopped.
+        #expect(tv.seeks == ["00:10:00"] && manager.duration == 1800 && manager.error == nil)
+        let stream = try #require(tv.loaded.last.flatMap(URL.init(string:)))
+        let (data, _) = try await URLSession.shared.data(from: stream)
+        #expect(data.count == 376)
+        // The matter is settled: pausing with the remote works as usual again.
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.loaded.count == 2 && manager.connectedDevice?.state == .paused)
+        manager.stop()
+    }
+
+    @Test func pausedEpisodeWaitsForPlayAfterTheAppWasSuspended() async throws {
+        let tv = FakeTV("resting.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let manager = manager(tv)
+        manager.cast(episode("resting-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        tv.moveWithRemote(to: "00:10:00")
+        try await waitFor { manager.position >= 600 }
+        manager.pause()
+        try await waitFor { manager.connectedDevice?.state == .paused && !manager.busy }
+        let position = manager.position
+        manager.appLeft()
+        manager.appReturned()
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.loaded.count == 1 && manager.connectedDevice?.state == .paused)
+        // Play alone would leave the TV waiting for data that never comes.
+        manager.play()
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying && manager.position > position }
+        #expect(tv.seeks == [DLNACommand.clock(position)] && manager.error == nil)
+        manager.stop()
+    }
+
+    /// Measured on the LG: four minutes after running dry it unloads the video.
+    /// By then it may show something else, so only the viewer may start it again.
+    @Test func episodeStaysReadyWhenTheTVGaveUp() async throws {
+        for skipping in [false, true] {
+            let tv = FakeTV("gaveup-\(skipping).test")
+            tv.behaveLikeLG()
+            tv.advance()
+            let manager = manager(tv)
+            manager.cast(episode("gaveup-source.test", lengths: (900, 900)), relay: true)
+            try await waitFor { manager.canSeek && manager.position > 5 }
+            tv.moveWithRemote(to: "00:10:00")
+            try await waitFor { manager.position >= 600 }
+            manager.appLeft()
+            // It can report 0 before it reports that it has stopped.
+            tv.moveWithRemote(to: "00:00:00")
+            try await waitFor { manager.position < 600 }
+            tv.afterPlay("STOPPED")
+            try await Task.sleep(for: .milliseconds(100))
+            manager.appReturned()
+            try await Task.sleep(for: .milliseconds(150))
+            let position = manager.position
+            #expect(manager.connectedDevice?.state == .paused && position >= 600 && manager.duration == 1800)
+            #expect(tv.loaded.count == 1 && !manager.keepsAwake && manager.error == nil)
+            _ = tv.takeCommands()
+            if skipping {
+                manager.seek(900)
+                try await waitFor { tv.loaded.count == 2 && tv.seeks.last == "00:15:00" && !manager.busy && manager.connectedDevice?.state == .paused }
+                #expect(tv.takeCommands().prefix(3) == ["Stop", "SetAVTransportURI", "Play"])
+            } else {
+                manager.play()
+                try await waitFor { tv.loaded.count == 2 && manager.isPlaying && manager.position > position }
+                #expect(tv.seeks == [DLNACommand.clock(position)] && manager.keepsAwake)
+            }
+            #expect(manager.error == nil)
+            manager.stop()
+        }
+    }
+
+    @Test func tvIsNotStartedLongAfterTheAppWasLeft() async throws {
+        let tv = FakeTV("evening.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let manager = manager(tv)
+        manager.cast(episode("evening-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        manager.appLeft(at: .now - 3600)
+        tv.afterPlay("PAUSED_PLAYBACK")
+        manager.appReturned()
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.loaded.count == 1)
+        manager.play()
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying }
+        manager.stop()
+    }
+
+    /// A short look at another app does not cut the TV off.
+    @Test func survivingConnectionIsLeftAlone() async throws {
+        let tv = FakeTV("glance.test")
+        tv.behaveLikeLG()
+        tv.advance()
+        let manager = manager(tv)
+        var video = episode("glance-source.test", lengths: (900, 900))
+        let segment = "G" + String(repeating: "x", count: 188 * 60000 - 1)
+        FakeNetwork.on("glance-source.test") { path, _ in
+            (200, path == "/ep.m3u8" ? "#EXTM3U\n#EXTINF:900,\na.ts\n#EXTINF:900,\nb.ts\n#EXT-X-ENDLIST\n" : segment)
+        }
+        video.startTime = 0
+        manager.cast(video, relay: true)
+        try await waitFor { manager.canSeek && manager.position > 5 }
+        // The TV's buffer is full, so it keeps its connection without reading.
+        let stream = try #require(tv.loaded.last.flatMap(URL.init(string:)))
+        let reader = NWConnection(host: .init(stream.host!), port: .init(rawValue: UInt16(stream.port!))!, using: .tcp)
+        reader.start(queue: .global())
+        reader.send(content: Data("GET \(stream.path) HTTP/1.1\r\nHost: tv\r\n\r\n".utf8), completion: .contentProcessed { _ in })
+        try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+            reader.receive(minimumIncompleteLength: 1000, maximumLength: 1000) { _, _, _, error in
+                if let error { done.resume(throwing: error) } else { done.resume() }
+            }
+        }
+        manager.appLeft()
+        manager.appReturned()
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { manager.connectedDevice?.state == .paused }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.loaded.count == 1 && manager.connectedDevice?.state == .paused)
+        manager.play()
+        try await waitFor { manager.isPlaying && !manager.busy }
+        #expect(tv.loaded.count == 1)
+        // Now the connection is lost after all, and the TV runs dry later on.
+        reader.cancel()
+        tv.afterPlay("PAUSED_PLAYBACK")
+        try await waitFor { tv.loaded.count == 2 && manager.isPlaying }
+        manager.stop()
+    }
+
+    @Test func loadingOnAnLGIsNotAnOutage() async throws {
+        let tv = FakeTV("loading.test")
+        tv.afterPlay("LG_TRANSITIONING")
+        let manager = manager(tv)
+        try await waitFor { manager.connectedDevice?.state == .buffering }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!manager.reconnecting && manager.connectedDevice?.state == .buffering)
+        manager.stop()
+    }
+
+    @Test func relaySettingIsRemembered() {
+        let suite = UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        #expect(!CastingManager(defaults: defaults).useRelay)
+        CastingManager(defaults: defaults).useRelay = true
+        #expect(CastingManager(defaults: defaults).useRelay)
+        CastingManager(defaults: defaults).useRelay = false
+        #expect(!CastingManager(defaults: defaults).useRelay)
+    }
+
+    @Test func relayAnswersAtTheSameAddressAfterARestart() async throws {
+        let relay = VideoProxyServer(upstream: FakeNetwork.session)
+        let video = episode("restart-source.test")
+        relay.restart()
+        let url = try await relay.proxiedURL(for: video)
+        let (stream, _) = try await relay.transportURL(for: url) { _ in }
+        relay.restart()
+        #expect(try await relay.address(of: stream) == stream)
+        let (data, _) = try await URLSession.shared.data(from: stream)
+        #expect(data.count == 376)
+    }
+
+    @Test func relayMovesWhenItsPortIsTaken() async throws {
+        let taken = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(taken) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                #expect(bind(taken, $0, size) == 0 && listen(taken, 1) == 0 && getsockname(taken, $0, &size) == 0)
+            }
+        }
+        let port = UInt16(bigEndian: address.sin_port)
+        let relay = VideoProxyServer(upstream: FakeNetwork.session, port: port)
+        let url = try await relay.proxiedURL(for: episode("taken-source.test"))
+        #expect(url.port != Int(port))
+        let (data, _) = try await URLSession.shared.data(from: url)
+        #expect(String(decoding: data, as: UTF8.self).contains("#EXTM3U"))
     }
 
     @Test func briefRefusalsDoNotEndTheCast() async throws {

@@ -44,9 +44,8 @@ class CastManager: NSObject, ObservableObject {
                 guard !Task.isCancelled else { return }
                 startPlayer(video, url)
             } catch {
-                if !Task.isCancelled {
-                    CastingManager.shared.error = String(localized: "Relay unavailable. Check Wi-Fi or turn off relay.")
-                }
+                // The relay needs Wi-Fi, but this device can also play without it.
+                if !Task.isCancelled { startPlayer(video, video.url) }
             }
         }
     }

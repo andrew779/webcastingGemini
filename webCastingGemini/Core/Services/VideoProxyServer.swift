@@ -10,9 +10,16 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     final class Report: @unchecked Sendable {
         private let lock = NSLock()
         private var status = Status.waiting
+        private var requests = 0
+        private var sent: ContinuousClock.Instant?
         var value: Status { lock.withLock { status } }
+        var serving: Bool { lock.withLock { requests > 0 } }
+        var lastSent: ContinuousClock.Instant? { lock.withLock { sent } }
+        func begin() { lock.withLock { requests += 1 } }
+        func end() { lock.withLock { requests -= 1 } }
         func record(_ next: Status) {
             lock.withLock {
+                if case .sent = next { sent = .now }
                 if case .requested = next, case .sent = status { return }
                 status = next
             }
@@ -21,11 +28,18 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     func status(for url: URL) -> Status {
         entry(for: url.deletingPathExtension().lastPathComponent)?.report.value ?? .waiting
     }
+    /// Whether the TV still holds a connection for this video.
+    func isServing(_ url: URL) -> Bool {
+        entry(for: url.deletingPathExtension().lastPathComponent)?.report.serving == true
+    }
+    func hasSent(_ url: URL, since time: ContinuousClock.Instant) -> Bool {
+        entry(for: url.deletingPathExtension().lastPathComponent)?.report.lastSent.map { $0 > time } == true
+    }
 
     struct Entry {
         let report: Report
         let playlist: Bool
-        let origin: String
+        var origin: String
         let url: URL
         let referer: String?
         let userAgent: String?
@@ -34,26 +48,55 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var port: UInt16?
+    /// The port to ask for again, so that a TV can keep using its address.
+    private var preferredPort: UInt16?
     private var listener: NWListener?
     private var entries: [String: Entry] = [:]
     private let entriesLock = NSLock()
     private let queue = DispatchQueue(label: "VideoProxyServer.network", qos: .userInitiated)
     private let upstream: URLSession
 
-    init(upstream: URLSession = URLSession(configuration: .ephemeral)) { self.upstream = upstream }
+    init(upstream: URLSession = URLSession(configuration: .ephemeral), port: UInt16? = nil) {
+        self.upstream = upstream
+        preferredPort = port
+    }
+
+    /// iOS takes the listening socket away from a suspended app, not always with
+    /// an error. Connections that survived are not affected by a new listener.
+    func restart() {
+        let stopped = stateLock.withLock {
+            port = nil
+            // The port is free only once this has finished. Then it starts again.
+            listener?.cancel()
+            return listener == nil && preferredPort != nil
+        }
+        if stopped { try? start() }
+    }
 
     private func start() throws {
         try stateLock.withLock {
             guard listener == nil else { return }
-            let server = try NWListener(using: .tcp)
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            // Relay addresses are IPv4. A listener for both kinds reports ready
+            // on iOS even if another app holds the IPv4 port.
+            (parameters.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
+            let server = try NWListener(using: parameters, on: preferredPort.flatMap(NWEndpoint.Port.init) ?? .any)
             server.newConnectionHandler = { [weak self] conn in self?.handleConnection(conn) }
             server.stateUpdateHandler = { [weak self, weak server] state in
                 guard let self, let server else { return }
+                defer { if case .cancelled = state { try? self.start() } }
                 self.stateLock.withLock {
                     guard self.listener === server else { return }
                     switch state {
-                    case .ready: self.port = server.port?.rawValue
-                    case .failed, .cancelled:
+                    case .ready:
+                        self.port = server.port?.rawValue
+                        self.preferredPort = self.port
+                    case .cancelled:
+                        self.listener = nil
+                    case .failed(let error):
+                        // Another app has the former port, so take any other.
+                        if error == .posix(.EADDRINUSE) { self.preferredPort = nil }
                         self.port = nil
                         self.listener = nil
                     default: break
@@ -65,25 +108,36 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         }
     }
 
-    @MainActor
-    func proxiedURL(for video: DetectedVideo, receiver: String? = nil) async throws -> URL {
-        try start()
+    private func origin(for receiver: String?) async throws -> String {
         for _ in 0..<100 {
             try Task.checkCancellation()
-            let (active, port) = stateLock.withLock { (listener != nil, self.port) }
-            guard active else { break }
-            if let port {
+            try start()
+            if let port = stateLock.withLock({ self.port }) {
                 guard let host = Self.findLANIP(receiver: receiver) else { break }
-                let origin = "http://\(host):\(port)"
-                let hls = video.quality == "HLS" || video.url.pathExtension.lowercased() == "m3u8"
-                let token = registerEntry(Entry(report: Report(), playlist: hls, origin: origin, url: video.url, referer: video.referer, userAgent: video.userAgent))
-                let ext = hls ? ".m3u8" : (video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension)
-                if let url = URL(string: "\(origin)/p/\(token)\(ext)") { return url }
-                break
+                return "http://\(host):\(port)"
             }
             try await Task.sleep(for: .milliseconds(30))
         }
         throw URLError(.cannotConnectToHost)
+    }
+
+    @MainActor
+    func proxiedURL(for video: DetectedVideo, receiver: String? = nil) async throws -> URL {
+        let origin = try await origin(for: receiver)
+        let hls = video.quality == "HLS" || video.url.pathExtension.lowercased() == "m3u8"
+        let token = registerEntry(Entry(report: Report(), playlist: hls, origin: origin, url: video.url, referer: video.referer, userAgent: video.userAgent))
+        let ext = hls ? ".m3u8" : (video.url.pathExtension.isEmpty ? "" : "." + video.url.pathExtension)
+        guard let url = URL(string: "\(origin)/p/\(token)\(ext)") else { throw URLError(.badURL) }
+        return url
+    }
+
+    /// Where a relayed video can be reached now. The port or this device's
+    /// address may have changed since it was registered.
+    func address(of url: URL, receiver: String? = nil) async throws -> URL {
+        let origin = try await origin(for: receiver)
+        guard let current = URL(string: origin + url.path) else { throw URLError(.badURL) }
+        entriesLock.withLock { entries[url.deletingPathExtension().lastPathComponent]?.origin = origin }
+        return current
     }
 
     func transportURL(for relay: URL, progress: @escaping @MainActor @Sendable (Int) -> Void) async throws -> (URL, Int) {
@@ -174,10 +228,10 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
                     try await write(initial, to: conn)
                     initial.removeAll()
                     sent = true
-                    entry.report.record(.sent)
                 } else {
                     try await write(data.subdata(in: start..<end), to: conn)
                 }
+                entry.report.record(.sent)
             }
             conn.cancel()
         } catch {
@@ -208,6 +262,11 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
     // MARK: - Connection handling
 
     private func handleConnection(_ conn: NWConnection) {
+        // On iOS 26 a write that waits for the TV never ends when the connection
+        // breaks, unless it is cancelled. The TV would seem to be still reading.
+        conn.stateUpdateHandler = { [weak conn] state in
+            if case .failed = state { conn?.cancel() }
+        }
         conn.start(queue: queue)
         readRequest(on: conn) { [weak self] request in
             guard let self = self, let request = request else { conn.cancel(); return }
@@ -267,6 +326,8 @@ nonisolated final class VideoProxyServer: NSObject, @unchecked Sendable {
         entry.report.record(.requested)
         let isHead = request.method == "HEAD"
         Task.detached { [weak self] in
+            entry.report.begin()
+            defer { entry.report.end() }
             await self?.proxy(entry: entry, clientHeaders: request.headers, conn: conn, isHead: isHead)
         }
     }

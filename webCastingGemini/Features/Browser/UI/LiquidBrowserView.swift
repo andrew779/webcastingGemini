@@ -20,6 +20,7 @@ struct LiquidBrowserView: View {
     @State private var invalidAddress = false
     @FocusState private var editing: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     private var playing: Bool { dlna.isCasting || player.isCasting }
     private var page: URL? { home ? nil : URL(string: browser.currentURLString) }
@@ -96,6 +97,10 @@ struct LiquidBrowserView: View {
         }
         .onChange(of: dlna.keepsAwake) { _, active in
             UIApplication.shared.isIdleTimerDisabled = active
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { dlna.appLeft() }
+            if phase == .active { dlna.appReturned() }
         }
         .onChange(of: player.isCasting) { _, active in
             if active { browser.actionSubject.send(.pausePageMedia) }
