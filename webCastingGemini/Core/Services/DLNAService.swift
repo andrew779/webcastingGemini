@@ -134,11 +134,37 @@ final class DLNAService {
     private var examined = Set<String>()
     private var searchBegan: ContinuousClock.Instant?
     private let targets: () -> [sockaddr_in]
+    private let doors: [Door]
 
-    init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard,
+    /// A TCP port that a TV keeps open, and where it describes its player there.
+    /// Without a path the player is somewhere else and has to be looked for.
+    struct Door {
+        var port: UInt16
+        var paths = [String]()
+    }
+
+    /// Whether a TV answers a direct question can change from one day to the next,
+    /// but these ports stay open. The first two are those of LG webOS, whose player
+    /// moves with every restart. The others are as reported for these makers.
+    static let knownDoors = [
+        Door(port: 3001), Door(port: 3000),
+        Door(port: 9197, paths: ["dmr"]), // Samsung
+        Door(port: 52323, paths: ["dmr.xml"]), // Sony
+        Door(port: 55000, paths: ["dmr/ddd.xml"]), // Panasonic
+        Door(port: 49153, paths: ["nmrDescription.xml", "description.xml"]), // Philips
+        Door(port: 49154, paths: ["nmrDescription.xml", "description.xml"]),
+        Door(port: 49152, paths: ["nmrDescription.xml", "description.xml"]),
+    ]
+    /// How many devices are being searched port by port, which takes many connections.
+    private var searches = 0
+    /// The first round of knocking may still find the saved TV at a new address.
+    private var knocking = false
+
+    init(session: URLSession = URLSession(configuration: .ephemeral), defaults: UserDefaults = .standard, doors: [Door] = DLNAService.knownDoors,
          targets: @escaping () -> [sockaddr_in] = { DLNAService.everyone() }) {
         self.session = session
         self.defaults = defaults
+        self.doors = doors
         self.targets = targets
     }
 
@@ -205,7 +231,7 @@ final class DLNAService {
             while true {
                 try Task.checkCancellation()
                 if let found = discoveredDevices.first(where: { Self.matches($0, saved: saved) }) { return found }
-                guard let began = searchBegan, began.duration(to: .now) < .seconds(3) || examining || !candidates.isEmpty else { throw error }
+                guard let began = searchBegan, began.duration(to: .now) < .seconds(knocking ? 12 : 3) || examining || !candidates.isEmpty else { throw error }
                 try await Task.sleep(for: .milliseconds(100))
             }
         }
@@ -227,6 +253,8 @@ final class DLNAService {
         let range = (1024..<2048).contains(old) ? 1024..<2048 : max(1, old - 64)..<min(65536, old + 65)
         var ports = range.filter { $0 != url.port }.sorted { abs($0 - old) < abs($1 - old) }.makeIterator()
         let deadline = ContinuousClock.now + .seconds(12)
+        searches += 1
+        defer { searches -= 1 }
         return try await withThrowingTaskGroup(of: CastDevice?.self) { group in
             defer { group.cancelAll() }
             func candidate() -> URL? {
@@ -329,6 +357,9 @@ final class DLNAService {
             var waiting = [sockaddr_in]()
             var reached = false
             var buffer = [UInt8](repeating: 0, count: 8192)
+            var sweep = Sweep()
+            defer { sweep.end() }
+            knocking = true
             while !Task.isCancelled {
                 // The TV or the viewer's permission may come a little later.
                 if tick % (discoveredDevices.isEmpty ? 50 : 100) == 0 {
@@ -336,6 +367,9 @@ final class DLNAService {
                     if tick > 0 { discoverSaved() }
                     waiting = targets()
                     reached = false
+                    if sweep.isDone, discoveredDevices.isEmpty {
+                        sweep.begin(waiting.filter { $0.sin_addr.s_addr != inet_addr(Self.multicast) }, doors: doors.map(\.port))
+                    }
                 }
                 if !waiting.isEmpty {
                     for target in waiting.prefix(64) where Self.ask(target, from: fd) { reached = true }
@@ -356,6 +390,13 @@ final class DLNAService {
                         discover(url)
                     }
                 }
+                // An app may only have so many connections open.
+                for (host, door) in sweep.step(starting: searches == 0 ? 64 : 0) {
+                    let paths = doors[door].paths
+                    for path in paths { URL(string: "http://\(host):\(doors[door].port)/\(path)").map { discover($0, guessed: true) } }
+                    if paths.isEmpty { Self.address(host).map(consider) }
+                }
+                if sweep.isDone { knocking = false }
                 examineNext()
                 tick += 1
                 try? await Task.sleep(for: .milliseconds(100))
@@ -396,7 +437,8 @@ final class DLNAService {
         discover(url, saved: saved)
     }
 
-    private func discover(_ url: URL, saved: [String:String]? = nil) {
+    /// Nothing else is tried on a device whose description was only `guessed`.
+    private func discover(_ url: URL, saved: [String:String]? = nil, guessed: Bool = false) {
         guard pending[url] == nil, !discoveredDevices.contains(where: { $0.location == url.absoluteString }) else { return }
         pending[url] = Task {
             defer { if !Task.isCancelled { pending[url] = nil } }
@@ -406,11 +448,11 @@ final class DLNAService {
                 if let device = try? Self.renderer(in: root, at: url) {
                     if let saved, !Self.matches(device, saved: saved) { return }
                     add(device)
-                } else if saved == nil, Self.mayBeTV(root) { consider(url) }
+                } else if saved == nil, !guessed, Self.mayBeTV(root) { consider(url) }
             } catch let error as URLError where error.code != .cannotConnectToHost {
                 // It does not answer after all.
             } catch {
-                if saved == nil, !Task.isCancelled { consider(url) }
+                if saved == nil, !guessed, !Task.isCancelled { consider(url) }
             }
         }
     }
@@ -447,10 +489,95 @@ final class DLNAService {
         discovery?.cancel()
         discovery = nil
         searchBegan = nil
+        knocking = false
         examination?.cancel()
         examination = nil
         candidates.removeAll()
         pending.values.forEach { $0.cancel() }
         pending.removeAll()
+    }
+}
+
+/// Finds out which addresses have certain ports open, without ever waiting. It
+/// only opens connections and closes them again.
+private nonisolated struct Sweep {
+    private var knocks = [(address: sockaddr_in, door: Int)]()
+    /// Addresses that did not even refuse. They are tried last.
+    private var silent = Set<UInt32>()
+    private var postponed = [(address: sockaddr_in, door: Int)]()
+    private var open = [(fd: Int32, address: sockaddr_in, door: Int, since: ContinuousClock.Instant)]()
+
+    var isDone: Bool { knocks.isEmpty && postponed.isEmpty && open.isEmpty }
+
+    /// The first door is tried everywhere before the next one.
+    mutating func begin(_ addresses: [sockaddr_in], doors: [UInt16]) {
+        silent.removeAll()
+        knocks = doors.enumerated().flatMap { door, port in
+            addresses.map { address in
+                var address = address
+                address.sin_port = port.bigEndian
+                return (address, door)
+            }
+        }.reversed()
+    }
+
+    /// Collects the answers so far and keeps up to `limit` connections going.
+    mutating func step(starting limit: Int) -> [(host: String, door: Int)] {
+        var found = [(host: String, door: Int)]()
+        var states = open.map { pollfd(fd: $0.fd, events: Int16(POLLOUT), revents: 0) }
+        if !states.isEmpty { poll(&states, nfds_t(states.count), 0) }
+        var waiting = open
+        waiting.removeAll()
+        for (item, state) in zip(open, states) {
+            var problem: Int32 = 0
+            if state.revents != 0 {
+                var size = socklen_t(MemoryLayout<Int32>.size)
+                getsockopt(item.fd, SOL_SOCKET, SO_ERROR, &problem, &size)
+                if problem == 0 { found.append((String(cString: inet_ntoa(item.address.sin_addr)), item.door)) }
+            } else if item.since.duration(to: .now) < .seconds(1) {
+                waiting.append(item)
+                continue
+            } else { problem = ETIMEDOUT }
+            if problem != 0, problem != ECONNREFUSED { silent.insert(item.address.sin_addr.s_addr) }
+            close(item.fd)
+        }
+        open = waiting
+        if limit == 0 { // They are repeated later, to make room for something else.
+            knocks += open.map { ($0.address, $0.door) }
+            open.forEach { close($0.fd) }
+            open.removeAll()
+        }
+        // An address that is not in use can fail at once, so tries are limited too.
+        for _ in 0..<256 where open.count < limit {
+            if knocks.isEmpty {
+                guard !postponed.isEmpty else { break }
+                knocks = postponed.reversed()
+                postponed.removeAll()
+                silent.removeAll()
+            }
+            let (address, door) = knocks.removeLast()
+            if silent.contains(address.sin_addr.s_addr) { postponed.append((address, door)) }
+            else if let fd = Self.knock(address) { open.append((fd, address, door, .now)) }
+        }
+        return found
+    }
+
+    mutating func end() {
+        for item in open { close(item.fd) }
+        self = Sweep()
+    }
+
+    private static func knock(_ address: sockaddr_in) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+        var address = address
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                fcntl(fd, F_SETFL, O_NONBLOCK) == 0 ? connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) : -1
+            }
+        }
+        if result == 0 || errno == EINPROGRESS { return fd }
+        close(fd)
+        return nil
     }
 }

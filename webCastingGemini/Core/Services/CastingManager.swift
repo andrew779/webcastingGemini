@@ -261,8 +261,10 @@ final class CastingManager: ObservableObject {
         dispatch?.cancel()
         dispatch = Task {
             try? await Task.sleep(for: delay)
-            let limit = ContinuousClock.now + pollInterval * 15
-            while !Task.isCancelled, busy || (!ready && .now < limit) {
+            // Up to 15 seconds, not counting the time a command takes.
+            var patience = 150
+            while !Task.isCancelled, busy || (!ready && patience > 0) {
+                if !busy { patience -= 1 }
                 try? await Task.sleep(for: pollInterval / 10)
             }
             if !Task.isCancelled { sendJump() }

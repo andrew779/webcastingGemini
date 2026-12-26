@@ -101,7 +101,7 @@ struct CastingTests {
         #expect(tv.controlURL == "http://tv.test:1234/upnp/control")
         let manager = CastingManager(service: service)
         manager.connect(to: tv)
-        let reopened = DLNAService(session: URLSession(configuration: config), defaults: defaults)
+        let reopened = DLNAService(session: URLSession(configuration: config), defaults: defaults, doors: [])
         #expect(reopened.savedRenderer?["id"] == tv.id)
         reopened.startDiscovery()
         defer { reopened.stopDiscovery() }
@@ -295,6 +295,26 @@ private final class Responder: @unchecked Sendable {
     }
 }
 
+/// A port on this computer that accepts connections, which is all a knock needs.
+private final class OpenPort {
+    let number: UInt16
+    private let fd: Int32
+    init(_ wanted: UInt16 = 0) {
+        fd = socket(AF_INET, SOCK_STREAM, 0)
+        var yes: Int32 = 1, address = DLNAService.target("127.0.0.1", port: wanted)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let fd = fd
+        withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                precondition(bind(fd, $0, size) == 0 && listen(fd, 16) == 0 && getsockname(fd, $0, &size) == 0)
+            }
+        }
+        number = UInt16(bigEndian: address.sin_port)
+    }
+    deinit { close(fd) }
+}
+
 // These share one address, so they take turns.
 @MainActor @Suite(.serialized)
 final class SearchTests {
@@ -302,10 +322,10 @@ final class SearchTests {
     init() { Ports.clear("127.0.0.1") }
     deinit { UserDefaults.standard.removePersistentDomain(forName: suite) }
 
-    private func service(asking targets: [sockaddr_in]) -> DLNAService {
+    private func service(asking targets: [sockaddr_in], doors: [DLNAService.Door] = []) -> DLNAService {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Ports.self]
-        return DLNAService(session: URLSession(configuration: config), defaults: UserDefaults(suiteName: suite)!) { targets }
+        return DLNAService(session: URLSession(configuration: config), defaults: UserDefaults(suiteName: suite)!, doors: doors) { targets }
     }
 
     private func waitFor(at location: SourceLocation = #_sourceLocation, _ condition: () -> Bool) async throws {
@@ -357,7 +377,8 @@ final class SearchTests {
         defer { service.stopDiscovery() }
         try await waitFor { Ports.requests(to: "127.0.0.1") > 0 }
         try await Task.sleep(for: .milliseconds(500))
-        #expect(Ports.requests(to: "127.0.0.1") == 1 && service.discoveredDevices.isEmpty && !service.examining)
+        // Requests are not counted: some of the previous test can still be on their way.
+        #expect(service.discoveredDevices.isEmpty && !service.examining)
     }
 
     // On a real TV it takes over five seconds to find the player's port.
@@ -372,6 +393,67 @@ final class SearchTests {
         service.startDiscovery()
         defer { service.stopDiscovery() }
         #expect(try await service.locateSaved().location == "http://127.0.0.1:1473")
+    }
+
+    // Seen on the LG a day later: it no longer answers any direct question.
+    @Test func silentTVIsFoundByItsOpenPort() async throws {
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let quiet = Responder { _ in nil }, port = OpenPort()
+        let service = service(asking: [quiet.target], doors: [.init(port: port.number)])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await waitFor { !service.discoveredDevices.isEmpty }
+        #expect(service.discoveredDevices.map(\.location) == ["http://127.0.0.1:1473"])
+    }
+
+    // Other makers keep the player at a fixed place.
+    @Test func playerAtAKnownPlaceIsFound() async throws {
+        let quiet = Responder { _ in nil }, port = OpenPort()
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:\(port.number)")
+        let service = service(asking: [quiet.target], doors: [.init(port: port.number, paths: ["dmr"])])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await waitFor { !service.discoveredDevices.isEmpty }
+        #expect(service.discoveredDevices.map(\.location) == ["http://127.0.0.1:\(port.number)/dmr"])
+    }
+
+    // Something else can use such a port. Its other ports are none of our business.
+    @Test func otherServicesOnKnownPortsAreLeftAlone() async throws {
+        let quiet = Responder { _ in nil }, port = OpenPort()
+        Ports.serve(page: "Something else", at: "127.0.0.1:\(port.number)")
+        Ports.serve("uuid:elsewhere", "Not looked for", at: "127.0.0.1:1473")
+        let service = service(asking: [quiet.target], doors: [.init(port: port.number, paths: ["dmr"])])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await Task.sleep(for: .milliseconds(1500))
+        #expect(service.discoveredDevices.isEmpty && !service.examining)
+    }
+
+    @Test func silentSavedTVIsFoundAtItsNewAddress() async throws {
+        Ports.slowDown("127.0.0.1")
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let quiet = Responder { _ in nil }, port = OpenPort()
+        let service = service(asking: [quiet.target], doors: [.init(port: port.number)])
+        service.remember(CastDevice(uuid: "uuid:mine", name: "TV", modelName: "", host: "", port: 80, type: .dlna,
+                                    location: "http://off-moved.test:1519/", controlURL: nil))
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        #expect(try await service.locateSaved().location == "http://127.0.0.1:1473")
+    }
+
+    // The TV may still be starting, or the viewer reading iOS's question.
+    @Test func closedPortsAreTriedAgain() async throws {
+        Ports.serve("uuid:mine", "TV", at: "127.0.0.1:1473")
+        let quiet = Responder { _ in nil }, number = OpenPort().number
+        let service = service(asking: [quiet.target], doors: [.init(port: number)])
+        service.startDiscovery()
+        defer { service.stopDiscovery() }
+        try await Task.sleep(for: .seconds(1))
+        #expect(service.discoveredDevices.isEmpty)
+        let port = OpenPort(number)
+        try await Task.sleep(for: .seconds(3))
+        try await waitFor { !service.discoveredDevices.isEmpty }
+        _ = port.number
     }
 
     // Without the multicast permission that one question always fails on iPhone.
@@ -445,6 +527,7 @@ private final class FakeTV: @unchecked Sendable {
     private var followsCommands = false
     private var time = "00:00:02"
     private var commands = [String]()
+    private var positions = 0
     private var details = ""
     private var miss: (near: Int, far: Int)?
     private var ticking = false
@@ -496,6 +579,8 @@ private final class FakeTV: @unchecked Sendable {
     /// Accepted and refused commands since the last call, without status queries.
     func takeCommands() -> [String] { lock.withLock { defer { commands = [] }; return commands } }
     var metadata: String { lock.withLock { details } }
+    /// How often the TV was asked for its position.
+    var reports: Int { lock.withLock { positions } }
     var device: CastDevice {
         CastDevice(uuid: host, name: "TV", modelName: "LG TV", host: "127.0.0.1", port: 80, type: .dlna,
                    location: nil, controlURL: "http://\(host)/control")
@@ -536,6 +621,7 @@ private final class FakeTV: @unchecked Sendable {
                     time = clock(target + (abs(target - now) > 60 ? miss.far : miss.near))
                 } else { time = wanted }
             case "GetPositionInfo":
+                positions += 1
                 if stale.left > 0 {
                     stale.left -= 1
                     return (200, "<RelTime>\(stale.time)</RelTime><TrackDuration>00:00:11</TrackDuration>")
@@ -794,7 +880,9 @@ struct RelaySessionTests {
         let watcher = manager.$position.sink { shown.append($0) }
         manager.skip(15)
         try await waitFor { tv.seeks.count > 1 }
-        try await Task.sleep(for: .milliseconds(250))
+        // By then the app has checked where the jump ended.
+        let asked = tv.reports
+        try await waitFor { tv.reports > asked + 20 }
         #expect(shown.first == 600 && shown.dropFirst().allSatisfy { $0 == 615 }, "\(shown)")
         // A TV that ends up elsewhere is still shown where it really is.
         tv.moveWithRemote(to: "00:03:00")
