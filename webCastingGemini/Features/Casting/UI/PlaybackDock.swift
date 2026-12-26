@@ -92,8 +92,8 @@ struct PlaybackDock: View {
                     .disabled(!seekable).accessibilityLabel(String(localized: "Playback position"))
                     .accessibilityAdjustableAction { direction in
                         switch direction {
-                        case .increment: seek(elapsed + 15)
-                        case .decrement: seek(elapsed - 15)
+                        case .increment: skip(15)
+                        case .decrement: skip(-15)
                         @unknown default: break
                         }
                     }
@@ -104,9 +104,9 @@ struct PlaybackDock: View {
                     IconButton("stop.fill", String(localized: "Stop playback")) {
                         if remote { dlna.stop() } else { player.stopCasting() }
                     }
-                    IconButton("gobackward.15", String(localized: "Back 15 seconds")) { seek(elapsed - 15) }.disabled(!seekable)
+                    IconButton("gobackward.15", String(localized: "Back 15 seconds")) { skip(-15) }.disabled(!seekable)
                     playButton
-                    IconButton("goforward.15", String(localized: "Forward 15 seconds")) { seek(elapsed + 15) }.disabled(!seekable)
+                    IconButton("goforward.15", String(localized: "Forward 15 seconds")) { skip(15) }.disabled(!seekable)
                     if remote {
                         IconButton("tv.slash", String(localized: "Stop and disconnect TV")) { dlna.disconnect() }
                     } else if compact {
@@ -159,6 +159,10 @@ struct PlaybackDock: View {
 
     private func release() {
         if let target = scrubber.finish() { seek(target) }
+    }
+
+    private func skip(_ seconds: Double) {
+        if remote { dlna.skip(Int(seconds)) } else { seek(elapsed + seconds) }
     }
 
     private func seek(_ target: Double) {

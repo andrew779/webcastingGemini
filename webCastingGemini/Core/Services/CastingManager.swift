@@ -29,6 +29,14 @@ final class CastingManager: ObservableObject {
     private var startPosition: Int?
     /// Where a jump in a relayed episode should land, until that was checked.
     private var landing: Int?
+    /// Where the viewer wants to be, until the TV can be told. Shown at once.
+    private var wanted: Int?
+    private var dispatch: Task<Void,Never>?
+    /// The target of the last jump, and for how many more reports of the TV other
+    /// positions are ignored: it can name the old one, or a wrong one, at first.
+    private var arriving: (target: Int, reports: Int)?
+    /// The TV has reported its state since the last command.
+    private var confirmed = false
     /// The TV has moved within a relayed episode by itself.
     private var seeksNatively = false
     /// The TV was seen playing on, so a position that stands still is a fault.
@@ -50,7 +58,7 @@ final class CastingManager: ObservableObject {
 
     var isCasting: Bool { connectedDevice.map { $0.state != .connected } ?? false }
     var isPlaying: Bool { connectedDevice?.state == .playing }
-    var canSeek: Bool { seekAllowed && hasPosition && duration > 0 && !busy }
+    var canSeek: Bool { seekAllowed && hasPosition && duration > 0 }
     private let service: DLNAService
     private let relay: VideoProxyServer
     private let defaults: UserDefaults
@@ -108,8 +116,15 @@ final class CastingManager: ObservableObject {
         busy = false
     }
 
+    private func forgetJump() {
+        dispatch?.cancel()
+        wanted = nil
+        arriving = nil
+    }
+
     private func reset() {
         invalidate()
+        forgetJump()
         background?.finish(success: error == nil)
         if let streamURL { relay.removeStream(streamURL) }
         if let seekURL { relay.removeStream(seekURL) }
@@ -219,10 +234,46 @@ final class CastingManager: ObservableObject {
     func stop() { perform(.stop) }
     func seek(_ seconds: Int) {
         guard canSeek else { return }
+        aim(at: seconds)
+        if ready { sendJump() } else { dispatchJump() }
+    }
+
+    /// Moves on from where the viewer already asked to be. Every jump makes the TV
+    /// load again, so presses in quick succession become a single one.
+    func skip(_ seconds: Int) {
+        guard canSeek else { return }
+        aim(at: position + seconds)
+        dispatchJump(after: pollInterval * 0.4)
+    }
+
+    private func aim(at seconds: Int) {
+        let target = min(duration, max(0, seconds))
+        wanted = target
+        position = target
         startPosition = nil
         landing = nil
-        let target = min(duration, max(0, seconds))
+    }
+
+    /// An LG refuses to seek while it is still loading after the last jump.
+    private var ready: Bool { !busy && confirmed && (isPlaying || connectedDevice?.state == .paused) }
+
+    private func dispatchJump(after delay: Duration = .zero) {
+        dispatch?.cancel()
+        dispatch = Task {
+            try? await Task.sleep(for: delay)
+            let limit = ContinuousClock.now + pollInterval * 15
+            while !Task.isCancelled, busy || (!ready && .now < limit) {
+                try? await Task.sleep(for: pollInterval / 10)
+            }
+            if !Task.isCancelled { sendJump() }
+        }
+    }
+
+    private func sendJump() {
+        guard let target = wanted else { return }
+        wanted = nil
         if seekURL != nil || cutOff, reopen(at: target) { return }
+        arriving = (target, 4)
         perform(.seek(target))
     }
 
@@ -233,6 +284,7 @@ final class CastingManager: ObservableObject {
         let paused = paused ?? (connectedDevice?.state == .paused)
         landing = nil
         if let relayed, seekURL == nil, seeksNatively || absence != nil {
+            forgetJump()
             startPosition = target
             position = target
             connectedDevice?.state = .connecting
@@ -240,6 +292,7 @@ final class CastingManager: ObservableObject {
             return true
         }
         guard let streamURL, let (url, offset, remaining) = relay.restartStream(streamURL, at: target) else { return false }
+        forgetJump()
         if let seekURL { relay.removeStream(seekURL) }
         seekURL = url
         streamOffset = offset
@@ -302,7 +355,9 @@ final class CastingManager: ObservableObject {
     private func perform(_ command: DLNACommand, disconnect: Bool = false, replacing: Bool = false, relayVideo: DetectedVideo? = nil, pauseAfterLoad: Bool = false) {
         guard let device = connectedDevice else { return }
         if busy, command.name != "Stop" { return }
+        if command.name == "Stop" { forgetJump() }
         invalidate()
+        confirmed = false
         let token = revision
         busy = true
         error = nil
@@ -366,7 +421,6 @@ final class CastingManager: ObservableObject {
                 if case .seek(let target) = command {
                     try await jump(to: target, on: device, token: token)
                     guard revision == token else { return }
-                    position = target
                 } else {
                     try await send(outgoing, to: device, token: token)
                 }
@@ -395,6 +449,7 @@ final class CastingManager: ObservableObject {
             } catch {
                 guard revision == token else { return }
                 self.error = error.localizedDescription
+                arriving = nil
                 if case .load = command {
                     if (error as? URLError)?.code == .timedOut {
                         if case .play = outgoing {
@@ -432,7 +487,7 @@ final class CastingManager: ObservableObject {
                     if streamURL != nil {
                         self.error = nil
                         busy = false
-                        if reopen(at: target) { return }
+                        if reopen(at: wanted ?? target) { return }
                     }
                     if Self.seekUnsupported.contains(code) { seekAllowed = false }
                 }
@@ -452,9 +507,15 @@ final class CastingManager: ObservableObject {
             var still = 0
             var previous: Int?
             var responded = false
+            var counted: ContinuousClock.Instant?
             while !Task.isCancelled {
                 guard let self, revision == token else { return }
                 polled = .now
+                // Around a jump the TV is asked more often. The counters below
+                // stand for seconds, so they skip the additional rounds.
+                let counts = counted.map { $0.duration(to: .now) >= self.pollInterval * 0.9 } ?? true
+                if counts { counted = .now }
+                let step = counts ? 1 : 0
                 var unloaded = false
                 do {
                     let info = try await service.send(.transport, to: device)
@@ -476,7 +537,7 @@ final class CastingManager: ObservableObject {
                         }
                         // Some TVs report STOPPED until the first data arrives.
                         // Give up sooner once the TV has begun loading.
-                        stops += 1
+                        stops += step
                         if connectedDevice?.state != .buffering || stops >= (responded ? 3 : 15) {
                             if connectedDevice?.state == .buffering {
                                 error = explained(String(localized: "Your TV can’t play this video. Try another source."))
@@ -488,10 +549,11 @@ final class CastingManager: ObservableObject {
                         connectedDevice?.state = .buffering
                         responded = true
                         stops = 0
-                        still += 1
+                        still += step
                     default: throw DLNAError.invalidResponse
                     }
                     failures = 0
+                    confirmed = true
                     reconnecting = false
                     keepsAwake = relaying && !unloaded
                     if !unloaded, isPlaying || connectedDevice?.state == .paused {
@@ -499,25 +561,29 @@ final class CastingManager: ObservableObject {
                         guard revision == token else { return }
                         let elapsed = DLNACommand.seconds(values?["RelTime"])
                         if let elapsed, let previous, isPlaying, (1...2).contains(elapsed - previous) { hasAdvanced = true }
-                        still = isPlaying && elapsed != nil && elapsed == previous ? still + 1 : 0
+                        still = isPlaying && elapsed != nil && elapsed == previous ? still + step : 0
                         previous = elapsed
                         hasPosition = elapsed != nil
-                        position = streamOffset + (elapsed ?? 0)
+                        let reported = streamOffset + (elapsed ?? 0)
+                        if let (target, reports) = arriving, wanted == nil {
+                            if abs(reported - target) <= 6 { position = reported }
+                            arriving = reports > step ? (target, reports - step) : nil
+                        } else if wanted == nil { position = reported }
                         duration = streamDuration > 0 ? streamDuration : (DLNACommand.seconds(values?["TrackDuration"]) ?? 0)
-                        if attempts % 10 == 0, let actions = try? await service.send(.actions, to: device)["Actions"],
+                        if counts, attempts % 10 == 0, let actions = try? await service.send(.actions, to: device)["Actions"],
                            revision == token, !actions.isEmpty {
                             seekAllowed = streamURL != nil || actions.uppercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "SEEK" }
                         }
                         // LG webOS guesses the byte position of a distant jump
                         // and can land 37 s away. From nearby it is accurate,
                         // so repeat the jump once, after its position settled.
-                        settled = isPlaying ? settled + 1 : 0
+                        settled = isPlaying ? settled + step : 0
                         if settled >= 2, let target = landing {
                             landing = nil
-                            if abs(position - target) > 6 {
+                            if abs(reported - target) > 6 {
                                 let moved = (try? await service.send(.seek(target), to: device)) != nil
                                 guard revision == token else { return }
-                                if moved { position = target }
+                                if moved { arriving = (target, 4) }
                             }
                         }
                         // TVs only accept Seek once playback has begun. If this
@@ -528,7 +594,11 @@ final class CastingManager: ObservableObject {
                                 var moved = true
                                 do { try await jump(to: start, on: device, token: token) } catch { moved = false }
                                 guard revision == token else { return }
-                                if moved { position = start; settled = 0 }
+                                if moved {
+                                    if wanted == nil { position = start }
+                                    arriving = (start, 4)
+                                    settled = 0
+                                }
                                 else {
                                     seeksNatively = false
                                     if reopen(at: start) { return }
@@ -552,7 +622,7 @@ final class CastingManager: ObservableObject {
                     }
                 } catch {
                     guard revision == token else { return }
-                    failures += 1
+                    failures += step
                     // Keep the session and its relayed stream: the TV can go on
                     // reading while its control service is briefly silent.
                     if failures >= 3 { reconnecting = true }
@@ -561,8 +631,8 @@ final class CastingManager: ObservableObject {
                         background?.finish(success: false)
                     }
                 }
-                attempts += 1
-                try? await Task.sleep(for: pollInterval)
+                attempts += step
+                try? await Task.sleep(for: wanted != nil || arriving != nil ? pollInterval / 4 : pollInterval)
             }
         }
     }

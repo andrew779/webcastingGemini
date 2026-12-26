@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Network
 import Testing
@@ -114,7 +115,7 @@ struct CastingTests {
         manager.pause()
         try await waitFor { manager.connectedDevice?.state == .paused }
         manager.seek(600)
-        try await waitFor { manager.position == 600 }
+        try await waitFor { !manager.busy && manager.position == 600 }
         manager.play()
         try await waitFor { manager.isPlaying }
         // A second sender should recover the control bar without loading again.
@@ -449,6 +450,9 @@ private final class FakeTV: @unchecked Sendable {
     private var ticking = false
     private var frozen = false
     private var briefRefusals = [String: String]()
+    private var load: (answer: UInt32, polls: Int, stale: Int)?
+    private var loading = 0
+    private var stale = (left: 0, time: "")
     let host: String
     init(_ host: String) {
         self.host = host
@@ -475,6 +479,12 @@ private final class FakeTV: @unchecked Sendable {
     func freeze() { lock.withLock { frozen = true } }
     /// The LG also answers with errors while it is still changing state.
     func refuseOnce(_ codes: [String: String]) { lock.withLock { briefRefusals = codes } }
+    /// Measured on the LG: it takes most of a second to answer a Seek, then loads.
+    /// Meanwhile it refuses to seek (710), and afterwards it can report the old
+    /// position for a moment.
+    func loadAfterSeek(answer milliseconds: UInt32 = 30, polls: Int, stale: Int = 0) {
+        lock.withLock { load = (milliseconds, polls, stale) }
+    }
     private func clock(_ value: Int) -> String {
         String(format: "%02d:%02d:%02d", value / 3600, value / 60 % 60, value % 60)
     }
@@ -491,7 +501,8 @@ private final class FakeTV: @unchecked Sendable {
                    location: nil, controlURL: "http://\(host)/control")
     }
     private func reply(_ action: String, _ body: String) -> (Int, String)? {
-        lock.withLock {
+        if action == "Seek", let load = lock.withLock({ load }) { usleep(load.answer * 1000) }
+        return lock.withLock {
             guard online else { return nil }
             if !action.hasPrefix("Get") { commands.append(action) }
             if let code = briefRefusals.removeValue(forKey: action) { return (500, code) }
@@ -505,17 +516,30 @@ private final class FakeTV: @unchecked Sendable {
                 loads.append(String(body.components(separatedBy: "<CurrentURI>").last!.prefix { $0 != "<" }))
             case "Play": if let refusal { return (500, refusal) }
             case "GetTransportInfo":
+                if loading > 0 {
+                    loading -= 1
+                    return (200, "<CurrentTransportState>TRANSITIONING</CurrentTransportState>")
+                }
                 current = states.count > 1 ? states.removeFirst() : states[0]
                 return (200, "<CurrentTransportState>\(current)</CurrentTransportState>")
             case "Seek":
                 // Real TVs refuse to seek before playback has begun.
                 guard !frozen, seekable.contains(current) else { return (500, followsCommands ? "501" : "701") }
+                guard loading == 0 else { return (500, "710") }
+                if let load {
+                    loading = load.polls
+                    stale = (load.stale, time)
+                }
                 let wanted = String(body.components(separatedBy: "<Target>").last!.prefix { $0 != "<" })
                 targets.append(wanted)
                 if let miss, let target = DLNACommand.seconds(wanted), let now = DLNACommand.seconds(time) {
                     time = clock(target + (abs(target - now) > 60 ? miss.far : miss.near))
                 } else { time = wanted }
             case "GetPositionInfo":
+                if stale.left > 0 {
+                    stale.left -= 1
+                    return (200, "<RelTime>\(stale.time)</RelTime><TrackDuration>00:00:11</TrackDuration>")
+                }
                 if ticking, !frozen, current == "PLAYING", let now = DLNACommand.seconds(time) { time = clock(now + 1) }
                 return (200, "<RelTime>\(time)</RelTime><TrackDuration>00:00:11</TrackDuration>")
             default: break
@@ -694,6 +718,105 @@ struct RelaySessionTests {
         try await Task.sleep(for: .milliseconds(150))
         #expect(tv.seeks.count == 5 && manager.position == 120)
         manager.stop()
+    }
+
+    /// A half-hour episode playing at 10:00 on a TV that behaves like the LG.
+    private func playing(_ name: String, on tv: FakeTV) async throws -> CastingManager {
+        tv.behaveLikeLG()
+        let manager = manager(tv)
+        manager.cast(episode("\(name)-source.test", lengths: (900, 900)), relay: true)
+        try await waitFor { manager.canSeek && manager.isPlaying }
+        manager.seek(600)
+        try await waitFor { tv.seeks == ["00:10:00"] && !manager.busy && manager.position == 600 }
+        try await Task.sleep(for: .milliseconds(100))
+        _ = tv.takeCommands()
+        return manager
+    }
+
+    // Four presses used to move the TV by 15 seconds: it was still answering the
+    // first one, and the others were dropped.
+    @Test func quickPressesBecomeOneJump() async throws {
+        let tv = FakeTV("presses.test")
+        let manager = try await playing("presses", on: tv)
+        tv.loadAfterSeek(polls: 3)
+        for _ in 0..<4 { manager.skip(15) }
+        #expect(manager.position == 660 && manager.canSeek)
+        try await waitFor { tv.seeks.count > 1 }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(tv.seeks == ["00:10:00", "00:11:00"] && manager.position == 660)
+        for _ in 0..<2 { manager.skip(-15) }
+        #expect(manager.position == 630)
+        try await waitFor { tv.seeks.count > 2 }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(tv.seeks.last == "00:10:30" && tv.seeks.count == 3 && manager.position == 630 && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func pressesWhileTheTVLoadsAreKept() async throws {
+        let tv = FakeTV("loading-presses.test")
+        let manager = try await playing("loading-presses", on: tv)
+        tv.loadAfterSeek(polls: 8)
+        manager.skip(15)
+        try await waitFor { manager.busy }
+        // The TV has not even answered yet.
+        #expect(manager.canSeek)
+        manager.skip(15)
+        #expect(manager.position == 630)
+        try await waitFor { tv.seeks.count > 1 && !manager.busy }
+        try await Task.sleep(for: .milliseconds(5))
+        // Now it loads and would refuse, which used to cost seconds of retries.
+        manager.skip(15)
+        #expect(manager.position == 645)
+        try await waitFor { tv.seeks.count > 2 }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(tv.seeks == ["00:10:00", "00:10:15", "00:10:45"] && manager.position == 645)
+        #expect(tv.takeCommands() == ["Seek", "Seek"] && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func pausingRightAfterAPressKeepsBoth() async throws {
+        let tv = FakeTV("press-pause.test")
+        let manager = try await playing("press-pause", on: tv)
+        manager.skip(15)
+        manager.pause()
+        try await waitFor { tv.seeks.count > 1 && !manager.busy && manager.connectedDevice?.state == .paused }
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(tv.seeks == ["00:10:00", "00:10:15"] && manager.position == 615)
+        #expect(tv.takeCommands().last == "Pause" && manager.connectedDevice?.state == .paused && manager.error == nil)
+        manager.stop()
+    }
+
+    @Test func timeNeverRunsBackDuringAJump() async throws {
+        let tv = FakeTV("steady.test")
+        let manager = try await playing("steady", on: tv)
+        tv.loadAfterSeek(polls: 3, stale: 2)
+        var shown = [Int]()
+        let watcher = manager.$position.sink { shown.append($0) }
+        manager.skip(15)
+        try await waitFor { tv.seeks.count > 1 }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(shown.first == 600 && shown.dropFirst().allSatisfy { $0 == 615 }, "\(shown)")
+        // A TV that ends up elsewhere is still shown where it really is.
+        tv.moveWithRemote(to: "00:03:00")
+        try await waitFor { manager.position == 180 }
+        watcher.cancel()
+        manager.stop()
+    }
+
+    @Test func pressesStayWithinTheEpisodeAndEndWithIt() async throws {
+        let tv = FakeTV("edges.test")
+        let manager = try await playing("edges", on: tv)
+        for _ in 0..<50 { manager.skip(-15) }
+        #expect(manager.position == 0)
+        try await waitFor { tv.seeks.last == "00:00:00" && !manager.busy }
+        try await Task.sleep(for: .milliseconds(100))
+        for _ in 0..<150 { manager.skip(15) }
+        #expect(manager.position == manager.duration)
+        // A press that the TV has not heard of yet dies with the cast.
+        manager.stop()
+        try await waitFor { !manager.isCasting }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(tv.seeks.count == 2 && tv.takeCommands().last == "Stop" && manager.position == 0)
     }
 
     @Test func frozenTVResumesTheWholeEpisode() async throws {
